@@ -2,7 +2,7 @@
 //! `POST /v1/chat/completions` (tools, reasoning), `POST /v1/completions`,
 //! `GET /v1/models`, `GET /health`, `GET /` (chat UI), `GET /dashboard`, `GET /api/stats`.
 
-use crate::engine::{EngineHandle, FinishReason, GenEvent, GenRequest, Usage};
+use crate::engine::{EngineHandle, FinishReason, GenEvent, GenRequest, TokenLogprob, Usage};
 use crate::metrics::metrics;
 use crate::sampler::SamplingParams;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -37,6 +37,10 @@ type St = Arc<AppState>;
 
 /// Reply length when a request sets none (capped by the context window).
 const DEFAULT_MAX_TOKENS: usize = 16384;
+/// Most replies generated for one request.
+const MAX_CHOICES: usize = 128;
+/// Most alternatives reported per token.
+const MAX_TOP_LOGPROBS: usize = 20;
 
 pub struct ApiError(StatusCode, String);
 
@@ -174,6 +178,11 @@ struct Common {
     stop: Vec<String>,
     stream: bool,
     include_usage: bool,
+    /// Replies per prompt.
+    n: usize,
+    /// Alternatives per token, if log probabilities are wanted.
+    logprobs: Option<usize>,
+    grammar: Option<llguidance::Matcher>,
 }
 
 fn f32_field(body: &Value, k: &str) -> Result<Option<f32>, ApiError> {
@@ -191,8 +200,12 @@ fn usize_field(body: &Value, k: &str) -> Result<Option<usize>, ApiError> {
 }
 
 fn parse_common(body: &Value) -> Result<Common, ApiError> {
-    if usize_field(body, "n")?.unwrap_or(1) != 1 {
-        return Err(bad("only n=1 is supported"));
+    let n = usize_field(body, "n")?.unwrap_or(1);
+    if !(1..=MAX_CHOICES).contains(&n) {
+        return Err(bad(format!("`n` must be between 1 and {MAX_CHOICES}")));
+    }
+    if usize_field(body, "best_of")?.is_some_and(|b| b != n) {
+        return Err(bad("`best_of` is not supported"));
     }
     let mut s = SamplingParams::default();
     if let Some(t) = f32_field(body, "temperature")? {
@@ -244,7 +257,35 @@ fn parse_common(body: &Value) -> Result<Common, ApiError> {
         stop: stop.into_iter().filter(|s| !s.is_empty()).collect(),
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         include_usage: body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false),
+        n,
+        logprobs: None,
+        grammar: None,
     })
+}
+
+fn top_logprobs(n: usize) -> Result<usize, ApiError> {
+    if n > MAX_TOP_LOGPROBS { Err(bad(format!("at most {MAX_TOP_LOGPROBS} log probabilities per token are supported"))) } else { Ok(n) }
+}
+
+/// The matcher for `response_format`, and an instruction that tells the model about it: the matcher
+/// alone gives valid JSON, but with field values that make little sense.
+fn parse_format(st: &AppState, body: &Value) -> Result<Option<(llguidance::Matcher, String)>, ApiError> {
+    let Some(f) = body.get("response_format").filter(|f| !f.is_null()) else { return Ok(None) };
+    let mut tell = "Answer with a single JSON object and nothing else.".to_string();
+    let schema = match f.get("type").and_then(Value::as_str) {
+        Some("text") => return Ok(None),
+        Some("json_object") => json!({"type": "object"}),
+        Some("json_schema") => {
+            let s = f.pointer("/json_schema/schema").cloned().ok_or_else(|| bad("`response_format.json_schema.schema` is missing"))?;
+            tell = format!("Answer the user in JSON, and with nothing else. The JSON must match this schema:\n{s}");
+            if let Some(d) = f.pointer("/json_schema/description").and_then(Value::as_str) {
+                tell += &format!("\nPurpose of the answer: {d}");
+            }
+            s
+        }
+        _ => return Err(bad("`response_format.type` must be text, json_object or json_schema")),
+    };
+    st.engine.tp.json_matcher(schema).map(|m| Some((m, tell))).map_err(|e| bad(format!("unsupported JSON schema: {e:#}")))
 }
 
 /// Convert OpenAI messages to the template's shape.
@@ -322,31 +363,132 @@ struct Mode {
     budget: Box<dyn Fn(usize) -> Option<usize> + Send>,
 }
 
-fn start(st: &AppState, prompt: Vec<u32>, c: &Common, mode: Mode) -> Result<mpsc::UnboundedReceiver<GenEvent>, ApiError> {
-    let room = st.engine.max_ctx.saturating_sub(prompt.len());
-    if room == 0 {
-        return Err(bad(format!("prompt is {} tokens, exceeding the context window of {}", prompt.len(), st.engine.max_ctx)));
+type Events = mpsc::UnboundedReceiver<(usize, GenEvent)>;
+
+/// Queue `c.n` replies to each prompt. Their events arrive on one channel, tagged with the choice.
+/// Replies to the same prompt follow each other, so that all but the first reuse its cache.
+fn start(st: &AppState, prompts: Vec<Vec<u32>>, c: &Common, mode: Mode) -> Result<Events, ApiError> {
+    for p in &prompts {
+        if p.len() >= st.engine.max_ctx {
+            return Err(bad(format!("prompt is {} tokens, exceeding the context window of {}", p.len(), st.engine.max_ctx)));
+        }
     }
     let (tx, rx) = mpsc::unbounded_channel();
-    let id = metrics().queued(mode.endpoint, "text".into(), "text", c.stream, prompt.len());
-    let max_tokens = c.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(room);
-    st.engine
-        .submit(GenRequest { id, prompt, thinking_budget: (mode.budget)(max_tokens), max_tokens, sampling: c.sampling.clone(), stop: c.stop.clone(), raw: mode.raw, tools: mode.tools, events: tx })
-        .map_err(|e| {
+    for index in 0..prompts.len() * c.n {
+        let prompt = prompts[index / c.n].clone();
+        let id = metrics().queued(mode.endpoint, "text".into(), "text", c.stream, prompt.len());
+        let max_tokens = c.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).min(st.engine.max_ctx - prompt.len());
+        let mut sampling = c.sampling.clone();
+        sampling.seed = sampling.seed.map(|s| s.wrapping_add((index % c.n) as u64));
+        let req = GenRequest {
+            id,
+            index,
+            prompt,
+            thinking_budget: (mode.budget)(max_tokens),
+            max_tokens,
+            sampling,
+            stop: c.stop.clone(),
+            raw: mode.raw,
+            tools: mode.tools,
+            logprobs: c.logprobs,
+            grammar: c.grammar.as_ref().map(|g| g.deep_clone()),
+            events: tx.clone(),
+        };
+        st.engine.submit(req).map_err(|e| {
             metrics().failed(id, e.to_string());
             ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
         })?;
+    }
     Ok(rx)
 }
 
-fn usage_json(u: &Usage) -> Value {
+/// Token counts of a request: a prompt counts once, however many replies it gets.
+struct Total {
+    n: usize,
+    each: Vec<Usage>,
+}
+
+impl Total {
+    fn new(prompts: usize, n: usize) -> Self {
+        Self { n, each: vec![Usage::default(); prompts * n] }
+    }
+    fn json(&self) -> Value {
+        let once = |f: fn(&Usage) -> usize| self.each.iter().step_by(self.n).map(f).sum::<usize>();
+        let all = |f: fn(&Usage) -> usize| self.each.iter().map(f).sum::<usize>();
+        let (prompt, completion) = (once(|u| u.prompt_tokens), all(|u| u.completion_tokens));
+        json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+            "prompt_tokens_details": {"cached_tokens": once(|u| u.cached_tokens)},
+            "completion_tokens_details": {"reasoning_tokens": all(|u| u.reasoning_tokens)},
+        })
+    }
+}
+
+/// `choices[].logprobs` of a chat completion.
+fn chat_logprobs(st: &AppState, lps: &[TokenLogprob]) -> Value {
+    let entry = |id: u32, lp: f32| {
+        let b = st.engine.tp.token_bytes(id);
+        json!({"token": String::from_utf8_lossy(&b), "logprob": lp, "bytes": b})
+    };
+    let content: Vec<Value> = lps
+        .iter()
+        .map(|l| {
+            let mut e = entry(l.id, l.logprob);
+            e["top_logprobs"] = l.top.iter().map(|&(id, lp)| entry(id, lp)).collect();
+            e
+        })
+        .collect();
+    json!({"content": content, "refusal": null})
+}
+
+/// `choices[].logprobs` of a text completion.
+fn text_logprobs(st: &AppState, lps: &[TokenLogprob]) -> Value {
+    let name = |id: u32| String::from_utf8_lossy(&st.engine.tp.token_bytes(id)).into_owned();
+    let top = |l: &TokenLogprob| -> Value { l.top.iter().map(|&(id, lp)| (name(id), json!(lp))).collect::<serde_json::Map<_, _>>().into() };
     json!({
-        "prompt_tokens": u.prompt_tokens,
-        "completion_tokens": u.completion_tokens,
-        "total_tokens": u.prompt_tokens + u.completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": u.cached_tokens},
-        "completion_tokens_details": {"reasoning_tokens": u.reasoning_tokens},
+        "tokens": lps.iter().map(|l| name(l.id)).collect::<Vec<_>>(),
+        "token_logprobs": lps.iter().map(|l| l.logprob).collect::<Vec<_>>(),
+        "top_logprobs": lps.iter().map(top).collect::<Vec<_>>(),
+        "text_offset": lps.iter().map(|l| l.offset).collect::<Vec<_>>(),
     })
+}
+
+/// One finished reply.
+#[derive(Default)]
+struct Reply {
+    content: String,
+    reasoning: String,
+    calls: Vec<Value>,
+    logprobs: Vec<TokenLogprob>,
+    finish: Option<FinishReason>,
+}
+
+/// Wait for all replies of a request.
+async fn collect(mut rx: Events, total: &mut Total) -> Result<Vec<Reply>, ApiError> {
+    let mut replies: Vec<Reply> = total.each.iter().map(|_| Reply::default()).collect();
+    while replies.iter().any(|r| r.finish.is_none()) {
+        let Some((i, ev)) = rx.recv().await else {
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "generation aborted".into()));
+        };
+        let r = &mut replies[i];
+        match ev {
+            GenEvent::Content(s, l) => {
+                r.content.push_str(&s);
+                r.logprobs.extend(l);
+            }
+            GenEvent::Reasoning(s) => r.reasoning.push_str(&s),
+            GenEvent::ToolCall { name, arguments } => r.calls.push(tool_call_json(r.calls.len(), &name, &arguments)),
+            GenEvent::Progress { .. } => {}
+            GenEvent::Done { finish, usage } => {
+                r.finish = Some(finish);
+                total.each[i] = usage;
+            }
+            GenEvent::Error(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e)),
+        }
+    }
+    Ok(replies)
 }
 
 fn tool_call_json(i: usize, name: &str, arguments: &str) -> Value {
@@ -358,8 +500,21 @@ fn tool_call_json(i: usize, name: &str, arguments: &str) -> Value {
 // /v1/chat/completions
 
 async fn chat_completions(State(st): State<St>, Json(body): Json<Value>) -> Result<Response, ApiError> {
-    let c = parse_common(&body)?;
-    let messages = normalize_messages(body.get("messages").unwrap_or(&Value::Null))?;
+    let mut c = parse_common(&body)?;
+    let with_logprobs = body.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
+    let top = usize_field(&body, "top_logprobs")?;
+    if top.is_some() && !with_logprobs {
+        return Err(bad("`top_logprobs` needs `logprobs: true`"));
+    }
+    if with_logprobs {
+        c.logprobs = Some(top_logprobs(top.unwrap_or(0))?);
+    }
+    let mut messages = normalize_messages(body.get("messages").unwrap_or(&Value::Null))?;
+    if let Some((grammar, tell)) = parse_format(&st, &body)? {
+        c.grammar = Some(grammar);
+        let at = messages.iter().take_while(|m| m["role"] == "system").count();
+        messages.insert(at, json!({"role": "system", "content": tell}));
+    }
     let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = body.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()) && !tool_choice_none).cloned();
     let effort = body
@@ -377,105 +532,93 @@ async fn chat_completions(State(st): State<St>, Json(body): Json<Value>) -> Resu
         (_, Some(b)) => Some(b),
         _ => crate::engine::default_thinking_budget(effort.as_ref(), max),
     };
-    let rx = start(&st, prompt, &c, Mode { endpoint: "chat", raw: false, tools: tools.is_some(), budget: Box::new(budget) })?;
+    let mut rx = start(&st, vec![prompt], &c, Mode { endpoint: "chat", raw: false, tools: tools.is_some(), budget: Box::new(budget) })?;
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
     let model = st.opts.model_name.clone();
 
+    let mut total = Total::new(1, c.n);
+
     if !c.stream {
-        let mut rx = rx;
-        let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
-        loop {
-            match rx.recv().await {
-                Some(GenEvent::Content(s)) => content.push_str(&s),
-                Some(GenEvent::Reasoning(s)) => reasoning.push_str(&s),
-                Some(GenEvent::ToolCall { name, arguments }) => calls.push(tool_call_json(calls.len(), &name, &arguments)),
-                Some(GenEvent::Progress { .. }) => {}
-                Some(GenEvent::Done { finish, usage }) => {
-                    let mut message = json!({"role": "assistant", "content": content});
-                    if !reasoning.is_empty() {
-                        message["reasoning_content"] = json!(reasoning);
-                    }
-                    let mut fr = finish.as_str();
-                    if !calls.is_empty() {
-                        message["tool_calls"] = Value::Array(calls);
-                        if content.is_empty() {
-                            message["content"] = Value::Null;
-                        }
-                        fr = FinishReason::ToolCalls.as_str();
-                    }
-                    return Ok(Json(json!({
-                        "id": id, "object": "chat.completion", "created": created, "model": model,
-                        "choices": [{"index": 0, "message": message, "finish_reason": fr, "logprobs": null}],
-                        "usage": usage_json(&usage),
-                    }))
-                    .into_response());
+        let choices: Vec<Value> = collect(rx, &mut total)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut message = json!({"role": "assistant", "content": r.content});
+                if !r.reasoning.is_empty() {
+                    message["reasoning_content"] = json!(r.reasoning);
                 }
-                Some(GenEvent::Error(e)) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e)),
-                None => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "generation aborted".into())),
-            }
-        }
+                let mut finish = r.finish;
+                if !r.calls.is_empty() {
+                    message["tool_calls"] = Value::Array(r.calls);
+                    if r.content.is_empty() {
+                        message["content"] = Value::Null;
+                    }
+                    finish = Some(FinishReason::ToolCalls);
+                }
+                let lp = if with_logprobs { chat_logprobs(&st, &r.logprobs) } else { Value::Null };
+                json!({"index": i, "message": message, "finish_reason": finish.map(|f| f.as_str()), "logprobs": lp})
+            })
+            .collect();
+        return Ok(Json(json!({"id": id, "object": "chat.completion", "created": created, "model": model, "choices": choices, "usage": total.json()})).into_response());
     }
 
     let (tx, out) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     // vLLM's `stream_options.continuous_usage_stats`: running usage on every chunk
     let continuous = c.include_usage && body.pointer("/stream_options/continuous_usage_stats").and_then(Value::as_bool).unwrap_or(false);
-    let chunk = move |delta: Value, finish: Option<&str>, usage: Option<&Value>| -> Event {
-        let mut j = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                           "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": null}]});
-        if let Some(u) = usage {
-            j["usage"] = u.clone();
-        }
-        Event::default().data(j.to_string())
-    };
+    let head = move |choices: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": choices});
     tokio::spawn(async move {
-        let mut rx = rx;
-        let send = |e: Event| tx.send(Ok(e)).is_ok();
-        if !send(chunk(json!({"role": "assistant", "content": ""}), None, None)) {
-            return;
+        let send = |j: Value| tx.send(Ok(Event::default().data(j.to_string()))).is_ok();
+        let choice = |i: usize, delta: Value, finish: Option<&str>, lp: Value| head(json!([{"index": i, "delta": delta, "finish_reason": finish, "logprobs": lp}]));
+        for i in 0..c.n {
+            if !send(choice(i, json!({"role": "assistant", "content": ""}), None, Value::Null)) {
+                return;
+            }
         }
-        let mut n_calls = 0;
-        let mut live: Option<Value> = None;
-        while let Some(ev) = rx.recv().await {
-            let u = if continuous { live.as_ref() } else { None };
-            let ok = match ev {
-                GenEvent::Content(s) => send(chunk(json!({"content": s}), None, u)),
-                GenEvent::Reasoning(s) => send(chunk(json!({"reasoning_content": s}), None, u)),
+        let mut n_calls = vec![0; c.n];
+        let mut left = c.n;
+        let mut live = false;
+        while let Some((i, ev)) = rx.recv().await {
+            let mut chunk = match ev {
+                GenEvent::Content(s, l) => choice(i, json!({"content": s}), None, if with_logprobs { chat_logprobs(&st, &l) } else { Value::Null }),
+                GenEvent::Reasoning(s) => choice(i, json!({"reasoning_content": s}), None, Value::Null),
                 GenEvent::ToolCall { name, arguments } => {
-                    let d = json!({"tool_calls": [tool_call_json(n_calls, &name, &arguments)]});
-                    n_calls += 1;
-                    send(chunk(d, None, u))
+                    n_calls[i] += 1;
+                    choice(i, json!({"tool_calls": [tool_call_json(n_calls[i] - 1, &name, &arguments)]}), None, Value::Null)
                 }
                 GenEvent::Progress { prompt_tokens, cached_tokens, completion_tokens } => {
-                    let v = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                                   "total_tokens": prompt_tokens + completion_tokens,
-                                   "prompt_tokens_details": {"cached_tokens": cached_tokens}});
+                    total.each[i] = Usage { prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens: 0 };
                     // after prefill, report the prompt size before the first token arrives
-                    let first = continuous && live.is_none();
-                    live = Some(v);
-                    if first {
-                        let j = json!({"id": "chatcmpl-usage", "object": "chat.completion.chunk", "created": created, "choices": [], "usage": live});
-                        send(Event::default().data(j.to_string()))
-                    } else {
-                        true
+                    if !continuous || std::mem::replace(&mut live, true) {
+                        continue;
                     }
+                    head(json!([]))
                 }
                 GenEvent::Done { finish, usage } => {
-                    let fr = if n_calls > 0 { "tool_calls" } else { finish.as_str() };
-                    send(chunk(json!({}), Some(fr), None));
-                    if c.include_usage {
-                        let u = json!({"id": "chatcmpl-usage", "object": "chat.completion.chunk", "created": created, "choices": [], "usage": usage_json(&usage)});
-                        send(Event::default().data(u.to_string()));
-                    }
-                    send(Event::default().data("[DONE]"));
-                    return;
+                    total.each[i] = usage;
+                    left -= 1;
+                    let fr = if n_calls[i] > 0 { FinishReason::ToolCalls } else { finish };
+                    choice(i, json!({}), Some(fr.as_str()), Value::Null)
                 }
                 GenEvent::Error(e) => {
-                    send(Event::default().data(json!({"error": {"message": e, "type": "server_error"}}).to_string()));
+                    send(json!({"error": {"message": e, "type": "server_error"}}));
                     return;
                 }
             };
-            if !ok {
+            if continuous {
+                chunk["usage"] = total.json();
+            }
+            if !send(chunk) {
+                return;
+            }
+            if left == 0 {
+                if c.include_usage {
+                    let mut last = head(json!([]));
+                    last["usage"] = total.json();
+                    send(last);
+                }
+                let _ = tx.send(Ok(Event::default().data("[DONE]")));
                 return;
             }
         }
@@ -487,74 +630,80 @@ async fn chat_completions(State(st): State<St>, Json(body): Json<Value>) -> Resu
 // /v1/completions (raw text continuation)
 
 async fn completions(State(st): State<St>, Json(body): Json<Value>) -> Result<Response, ApiError> {
-    let c = parse_common(&body)?;
+    let mut c = parse_common(&body)?;
+    c.max_tokens.get_or_insert(16);
+    c.logprobs = usize_field(&body, "logprobs")?.map(top_logprobs).transpose()?;
+    for k in ["echo", "suffix"] {
+        if body.get(k).is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) {
+            return Err(bad(format!("`{k}` is not supported")));
+        }
+    }
     let tp = &st.engine.tp;
-    let prompt = match body.get("prompt") {
-        Some(Value::String(s)) => tp.encode(s).map_err(|e| bad(e.to_string()))?,
-        Some(Value::Array(a)) if a.len() == 1 && a[0].is_string() => tp.encode(a[0].as_str().unwrap()).map_err(|e| bad(e.to_string()))?,
-        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_u64) => a.iter().map(|x| x.as_u64().unwrap() as u32).collect(),
-        _ => return Err(bad("`prompt` must be a string (batched prompts are not supported)")),
+    let ids = |v: &Value| v.as_array().filter(|a| a.iter().all(Value::is_u64)).map(|a| a.iter().map(|x| x.as_u64().unwrap() as u32).collect::<Vec<_>>());
+    let one = |v: &Value| match v {
+        Value::String(s) => tp.encode(s).map_err(|e| bad(e.to_string())),
+        v => ids(v).ok_or_else(|| bad("`prompt` must be a string, an array of token ids, or an array of either")),
     };
-    if prompt.is_empty() {
+    let prompts = match body.get("prompt") {
+        Some(v @ Value::Array(a)) if ids(v).is_none() => a.iter().map(one).collect::<Result<Vec<_>, _>>()?,
+        v => vec![one(v.unwrap_or(&Value::Null))?],
+    };
+    if prompts.iter().any(Vec::is_empty) {
         return Err(bad("`prompt` must not be empty"));
     }
+    if prompts.len() * c.n > MAX_CHOICES {
+        return Err(bad(format!("a request can have at most {MAX_CHOICES} replies")));
+    }
     let vocab = tp.tokenizer.get_vocab_size(true) as u32;
-    if prompt.iter().any(|&t| t >= vocab) {
+    if prompts.iter().flatten().any(|&t| t >= vocab) {
         return Err(bad("`prompt` contains a token id outside the vocabulary"));
     }
-    let c = Common { max_tokens: Some(c.max_tokens.unwrap_or(16)), ..c };
-    let rx = start(&st, prompt, &c, Mode { endpoint: "completions", raw: true, tools: false, budget: Box::new(|_| None) })?;
+    let mut total = Total::new(prompts.len(), c.n);
+    let mut left = total.each.len();
+    let mut rx = start(&st, prompts, &c, Mode { endpoint: "completions", raw: true, tools: false, budget: Box::new(|_| None) })?;
     let id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = now();
     let model = st.opts.model_name.clone();
+    let head = move |choices: Value| json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": choices});
+    let engine = st.clone();
+    let choice = move |i: usize, text: &str, finish: Option<FinishReason>, l: &[TokenLogprob]| {
+        let lp = if c.logprobs.is_some() { text_logprobs(&engine, l) } else { Value::Null };
+        json!({"index": i, "text": text, "finish_reason": finish.map(|f| f.as_str()), "logprobs": lp})
+    };
     if !c.stream {
-        let mut rx = rx;
-        let mut text = String::new();
-        loop {
-            match rx.recv().await {
-                Some(GenEvent::Content(s)) | Some(GenEvent::Reasoning(s)) => text.push_str(&s),
-                Some(GenEvent::ToolCall { .. }) | Some(GenEvent::Progress { .. }) => {}
-                Some(GenEvent::Done { finish, usage }) => {
-                    return Ok(Json(json!({
-                        "id": id, "object": "text_completion", "created": created, "model": model,
-                        "choices": [{"index": 0, "text": text, "finish_reason": finish.as_str(), "logprobs": null}],
-                        "usage": usage_json(&usage),
-                    }))
-                    .into_response());
-                }
-                Some(GenEvent::Error(e)) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e)),
-                None => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "generation aborted".into())),
-            }
-        }
+        let replies = collect(rx, &mut total).await?;
+        let mut j = head(replies.iter().enumerate().map(|(i, r)| choice(i, &r.content, r.finish, &r.logprobs)).collect());
+        j["usage"] = total.json();
+        return Ok(Json(j).into_response());
     }
     let (tx, out) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     tokio::spawn(async move {
-        let mut rx = rx;
-        let chunk = |text: &str, finish: Option<&str>| {
-            Event::default().data(json!({"id": id, "object": "text_completion", "created": created, "model": model,
-                                         "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": null}]}).to_string())
-        };
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                GenEvent::Content(s) | GenEvent::Reasoning(s) => {
-                    if tx.send(Ok(chunk(&s, None))).is_err() {
-                        return;
-                    }
-                }
-                GenEvent::ToolCall { .. } | GenEvent::Progress { .. } => {}
+        let send = |j: Value| tx.send(Ok(Event::default().data(j.to_string()))).is_ok();
+        while let Some((i, ev)) = rx.recv().await {
+            let c0 = match ev {
+                GenEvent::Content(s, l) => choice(i, &s, None, &l),
+                GenEvent::Reasoning(_) | GenEvent::ToolCall { .. } | GenEvent::Progress { .. } => continue,
                 GenEvent::Done { finish, usage } => {
-                    let _ = tx.send(Ok(chunk("", Some(finish.as_str()))));
-                    if c.include_usage {
-                        let u = json!({"id": id, "object": "text_completion", "created": created, "choices": [], "usage": usage_json(&usage)});
-                        let _ = tx.send(Ok(Event::default().data(u.to_string())));
-                    }
-                    let _ = tx.send(Ok(Event::default().data("[DONE]")));
-                    return;
+                    total.each[i] = usage;
+                    left -= 1;
+                    choice(i, "", Some(finish), &[])
                 }
                 GenEvent::Error(e) => {
-                    let _ = tx.send(Ok(Event::default().data(json!({"error": {"message": e, "type": "server_error"}}).to_string())));
+                    send(json!({"error": {"message": e, "type": "server_error"}}));
                     return;
                 }
+            };
+            if !send(head(json!([c0]))) {
+                return;
+            }
+            if left == 0 {
+                if c.include_usage {
+                    let mut last = head(json!([]));
+                    last["usage"] = total.json();
+                    send(last);
+                }
+                let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                return;
             }
         }
     });

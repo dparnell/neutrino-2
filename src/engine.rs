@@ -41,10 +41,39 @@ pub struct Usage {
     pub reasoning_tokens: usize,
 }
 
+/// Log probability of a generated token under the model's own distribution (before temperature,
+/// penalties, bias and grammar), with the most likely alternatives.
+#[derive(Debug, Clone)]
+pub struct TokenLogprob {
+    pub id: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+    /// Where the token starts in the reply's text (bytes).
+    pub offset: usize,
+}
+
+impl TokenLogprob {
+    fn new(logits: &[f32], id: u32, top: usize, offset: usize) -> Self {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let norm = max as f64 + logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln();
+        let lp = |i: u32| (logits[i as usize] as f64 - norm) as f32;
+        let mut best: Vec<u32> = Vec::new();
+        if top > 0 {
+            best = (0..logits.len() as u32).collect();
+            let order = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+            best.select_nth_unstable_by(top - 1, order);
+            best.truncate(top);
+            best.sort_unstable_by(order);
+        }
+        Self { id, logprob: lp(id), top: best.into_iter().map(|i| (i, lp(i))).collect(), offset }
+    }
+}
+
 #[derive(Debug)]
 pub enum GenEvent {
     Reasoning(String),
-    Content(String),
+    /// Text of the reply, and its tokens if log probabilities were requested.
+    Content(String, Vec<TokenLogprob>),
     ToolCall { name: String, arguments: String },
     /// Running token counts: once after prefill, then after every generated token.
     Progress { prompt_tokens: usize, cached_tokens: usize, completion_tokens: usize },
@@ -54,6 +83,8 @@ pub enum GenEvent {
 
 pub struct GenRequest {
     pub id: u64,
+    /// Number of the choice this generates; sent with every event.
+    pub index: usize,
     pub prompt: Vec<u32>,
     /// Close the reasoning section after this many tokens.
     pub thinking_budget: Option<usize>,
@@ -64,7 +95,18 @@ pub struct GenRequest {
     pub raw: bool,
     /// The request offers tools, so the reply may be a tool call instead of text.
     pub tools: bool,
-    pub events: UnboundedSender<GenEvent>,
+    /// Report log probabilities of the reply's tokens, with this many alternatives.
+    pub logprobs: Option<usize>,
+    /// Restricts the reply's text (not the reasoning before it).
+    pub grammar: Option<llguidance::Matcher>,
+    pub events: UnboundedSender<(usize, GenEvent)>,
+}
+
+impl GenRequest {
+    /// False if the client has gone away.
+    fn send(&self, ev: GenEvent) -> bool {
+        self.events.send((self.index, ev)).is_ok()
+    }
 }
 
 #[derive(Clone)]
@@ -89,7 +131,7 @@ pub fn spawn(gpu: crate::gpu::Gpu, model: Model, tp: Arc<TextProcessor>) -> Engi
         .spawn(move || {
             let mut engine = Engine { gpu, model, tp: tpc, history: Vec::new(), batch: Batch::default(), drafted: 0, accepted: 0 };
             while let Ok(req) = rx.recv() {
-                let events = req.events.clone();
+                let (events, index) = (req.events.clone(), req.index);
                 let id = req.id;
                 metrics().started(id);
                 let res = engine.run(req);
@@ -101,7 +143,7 @@ pub fn spawn(gpu: crate::gpu::Gpu, model: Model, tp: Arc<TextProcessor>) -> Engi
                     tracing::error!("generation failed: {e:#}");
                     engine.model.reset(&engine.gpu);
                     engine.history.clear();
-                    let _ = events.send(GenEvent::Error(format!("{e:#}")));
+                    let _ = events.send((index, GenEvent::Error(format!("{e:#}"))));
                 }
             }
         })
@@ -147,6 +189,8 @@ const MAX_DRAFT: usize = 5;
 /// Stop drafting once the estimated probability that all drafted tokens are right falls below
 /// this: a step and another row cost about 4 ms, a third of a plain decoding step.
 const MIN_CONFIDENCE: f32 = 0.4;
+/// The same for integrated GPUs, where another row costs three quarters of a decoding step.
+const MIN_CONFIDENCE_SLOW: f32 = 0.8;
 
 /// Appended to the reasoning when its token budget runs out.
 const WRAP_UP: &str = "\n\nI have thought about this enough; now I will write the final answer.";
@@ -181,7 +225,12 @@ impl Engine {
         0
     }
 
-    fn run(&mut self, req: GenRequest) -> anyhow::Result<()> {
+    fn run(&mut self, mut req: GenRequest) -> anyhow::Result<()> {
+        if req.events.is_closed() {
+            metrics().cancelled(req.id);
+            return Ok(());
+        }
+        let mut grammar = req.grammar.take();
         let prompt = &req.prompt;
         if prompt.is_empty() {
             bail!("empty prompt");
@@ -218,7 +267,7 @@ impl Engine {
             prefill_s,
             (prompt.len() - cached) as f64 / prefill_s.max(1e-9)
         );
-        self.generate(&req, logits, cached, prefill_s)
+        self.generate(&req, logits, cached, prefill_s, grammar.as_mut())
     }
 
     /// Append `id` to the sequence and return the logits after it. Runs the model only if `id` is
@@ -234,12 +283,13 @@ impl Engine {
             let mut tokens = vec![id];
             let max = max_draft.min(MAX_DRAFT).min(self.model.ctx - pos - 1);
             if self.model.draft.is_some() && max > 0 {
+                let least = if self.gpu.is_discrete() { MIN_CONFIDENCE } else { MIN_CONFIDENCE_SLOW };
                 let mut sure = 1.0;
                 let mut n = 0;
                 let steps = self.model.draft(&mut self.gpu, id, pos, b.part(&b.taps), |s| {
                     sure *= s.confidence;
-                    n += (sure >= MIN_CONFIDENCE) as usize;
-                    sure >= MIN_CONFIDENCE && n < max
+                    n += (sure >= least) as usize;
+                    sure >= least && n < max
                 })?;
                 tokens.extend(steps[..n].iter().map(|s| s.token));
                 self.drafted += n;
@@ -253,7 +303,7 @@ impl Engine {
         Ok(())
     }
 
-    fn generate(&mut self, req: &GenRequest, mut logits: Vec<f32>, cached: usize, prefill_s: f64) -> anyhow::Result<()> {
+    fn generate(&mut self, req: &GenRequest, mut logits: Vec<f32>, cached: usize, prefill_s: f64, mut grammar: Option<&mut llguidance::Matcher>) -> anyhow::Result<()> {
         let mut sampler = Sampler::new(req.sampling.clone());
         (self.drafted, self.accepted) = (0, 0);
         for &t in &req.prompt {
@@ -272,13 +322,18 @@ impl Engine {
         let mut raw_text_ids: Vec<u32> = Vec::new();
         let mut raw_emitted = 0usize;
         let progress = |n: usize| GenEvent::Progress { prompt_tokens: req.prompt.len(), cached_tokens: cached, completion_tokens: n };
-        if req.events.send(progress(0)).is_err() {
+        if !req.send(progress(0)) {
             metrics().cancelled(req.id);
             return Ok(());
         }
         // tokens to emit instead of sampling: closes the reasoning once its budget is spent
         let mut forced: VecDeque<u32> = VecDeque::new();
         let mut budget = req.thinking_budget.filter(|_| !req.raw);
+        // without reasoning the prompt already opens the text section
+        let mut in_text = req.raw || req.prompt.last() == Some(&tok::CONTENT_TEXT);
+        let mut grammar_done = false;
+        // tokens whose text has not been sent yet
+        let mut lps: Vec<TokenLogprob> = Vec::new();
         loop {
             for &s in &suppress {
                 if let Some(l) = logits.get_mut(s as usize) {
@@ -294,12 +349,33 @@ impl Engine {
                     forced.push_back(tok::CONTENT_TEXT);
                 }
             }
+            let original = req.logprobs.filter(|_| in_text).map(|_| logits.clone());
+            if let Some(g) = grammar.as_mut() {
+                let mut forbid = |i: usize| logits[i] = f32::NEG_INFINITY;
+                if in_text {
+                    g.compute_mask_or_eos()?.iter_unset_entries(&mut forbid);
+                } else if grammar_done {
+                    forced.push_back(tok::END_SAMPLING);
+                } else if parser.is_idle() {
+                    // text without a header would escape the grammar, and so would no text at all
+                    (0..tok::FIRST_SPECIAL as usize).for_each(&mut forbid);
+                    if !had_tool {
+                        forbid(tok::END_SAMPLING as usize);
+                    }
+                }
+            }
             let id = forced.pop_front().unwrap_or_else(|| sampler.sample(&mut logits));
             sampler.observe(id);
+            if let Some(g) = grammar.as_mut().filter(|g| in_text && !g.is_stopped()) {
+                g.consume_token(id)?;
+            }
+            if let (Some(l), true) = (&original, id < tok::FIRST_SPECIAL) {
+                lps.push(TokenLogprob::new(l, id, req.logprobs.unwrap(), content.len()));
+            }
             n += 1;
             usage.completion_tokens = n;
             metrics().token(req.id);
-            let _ = req.events.send(progress(n));
+            req.send(progress(n));
 
             let mut stop_now = false;
             if self.tp.eos.contains(&id) {
@@ -325,6 +401,8 @@ impl Engine {
                 events = parser.finish(&self.tp);
             } else {
                 events = parser.push(&self.tp, id);
+                grammar_done |= in_text && !parser.in_text();
+                in_text = parser.in_text();
             }
             for ev in events {
                 let msg = match ev {
@@ -369,13 +447,14 @@ impl Engine {
                         if upto > emitted {
                             let piece = content[emitted..upto].to_string();
                             emitted = upto;
-                            GenEvent::Content(piece)
+                            let sent = lps.iter().take_while(|l| l.offset < upto).count();
+                            GenEvent::Content(piece, lps.drain(..sent).collect())
                         } else {
                             continue;
                         }
                     }
                 };
-                if req.events.send(msg).is_err() {
+                if !req.send(msg) {
                     tracing::info!("client went away; stopping generation");
                     metrics().cancelled(req.id);
                     return Ok(());
@@ -389,10 +468,10 @@ impl Engine {
                 for ev in parser.finish(&self.tp) {
                     let m = match ev {
                         ParseEvent::Reasoning(s) => GenEvent::Reasoning(s),
-                        ParseEvent::Content(s) => GenEvent::Content(s),
+                        ParseEvent::Content(s) => GenEvent::Content(s, std::mem::take(&mut lps)),
                         ParseEvent::ToolCall(name, arguments) => GenEvent::ToolCall { name, arguments },
                     };
-                    let _ = req.events.send(m);
+                    req.send(m);
                 }
                 break;
             }
@@ -401,7 +480,7 @@ impl Engine {
         if finish != FinishReason::Stop || emitted < content.len() {
             // flush held-back text when no stop string matched
             if emitted < content.len() && !req.stop.iter().any(|s| content[emitted..].contains(s.as_str())) {
-                let _ = req.events.send(GenEvent::Content(content[emitted..].to_string()));
+                req.send(GenEvent::Content(content[emitted..].to_string(), lps));
             }
         }
         let decode_s = t1.elapsed().as_secs_f64();
@@ -418,7 +497,7 @@ impl Engine {
             finish.as_str()
         );
         metrics().finished(req.id, finish.as_str(), &usage);
-        let _ = req.events.send(GenEvent::Done { finish, usage });
+        req.send(GenEvent::Done { finish, usage });
         Ok(())
     }
 }

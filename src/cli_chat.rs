@@ -41,11 +41,11 @@ pub fn repl(engine: engine::EngineHandle, tp: Arc<text::TextProcessor>, effort: 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let id = metrics::metrics().queued("cli", "text".into(), "text", true, prompt.len());
         let sampling = sampler::SamplingParams { temperature, ..Default::default() };
-        engine.submit(engine::GenRequest { id, prompt, thinking_budget: engine::default_thinking_budget(Some(&json!(effort)), max_tokens), max_tokens, sampling, stop: vec![], raw: false, tools: false, events: tx })?;
+        engine.submit(engine::GenRequest { id, index: 0, prompt, thinking_budget: engine::default_thinking_budget(Some(&json!(effort)), max_tokens), max_tokens, sampling, stop: vec![], raw: false, tools: false, logprobs: None, grammar: None, events: tx })?;
         let (mut reasoning, mut content) = (String::new(), String::new());
         let mut in_reasoning = false;
         while let Some(ev) = rx.blocking_recv() {
-            match ev {
+            match ev.1 {
                 engine::GenEvent::Reasoning(s) => {
                     if !in_reasoning {
                         print!("\x1b[2m[thinking] ");
@@ -54,7 +54,7 @@ pub fn repl(engine: engine::EngineHandle, tp: Arc<text::TextProcessor>, effort: 
                     print!("{s}");
                     reasoning.push_str(&s);
                 }
-                engine::GenEvent::Content(s) => {
+                engine::GenEvent::Content(s, _) => {
                     if in_reasoning {
                         print!("\x1b[0m\n\n");
                         in_reasoning = false;

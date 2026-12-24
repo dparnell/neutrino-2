@@ -173,6 +173,9 @@ pub struct Gpu {
     profile: Option<Mutex<HashMap<K, (u64, f64)>>>,
     /// Bytes uploaded since the last flush.
     staged: AtomicU64,
+    /// Submit after this many dispatches: integrated and software GPUs would otherwise exceed the
+    /// time an OS watchdog allows one submission.
+    max_ops: usize,
 }
 
 /// Workgroup counts of a dispatch: given, or read from a buffer the GPU wrote.
@@ -254,6 +257,7 @@ impl Gpu {
             }
         };
         let info = adapter.get_info();
+        let discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
         let alimits = adapter.limits();
 
         // Ask for everything the adapter offers on the axes that matter for big weight buffers.
@@ -325,6 +329,7 @@ impl Gpu {
             param_align,
             bind_cache: HashMap::new(),
             staged: AtomicU64::new(0),
+            max_ops: if discrete { usize::MAX } else { 8 },
             profile: profile.then(Default::default),
         })
     }
@@ -408,6 +413,10 @@ impl Gpu {
             .min(self.limits.max_buffer_size)
     }
 
+    pub fn is_discrete(&self) -> bool {
+        self.info.device_type == wgpu::DeviceType::DiscreteGpu
+    }
+
     pub fn recorder(&self) -> Recorder {
         Recorder {
             params: Vec::with_capacity(self.param_align * 512),
@@ -477,6 +486,9 @@ impl Gpu {
             bg
         };
         rec.ops.push(Op::Dispatch { kernel, bind_group, wg: wg.into() });
+        if rec.ops.len() >= self.max_ops {
+            self.flush(rec);
+        }
     }
 
     /// Queue a buffer copy in order with the surrounding dispatches.

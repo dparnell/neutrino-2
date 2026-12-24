@@ -5,8 +5,11 @@ use minijinja::value::{Kwargs, Value};
 use minijinja::{Environment, Error, ErrorKind};
 use serde_json::Value as Json;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub mod tok {
+    /// Smaller ids are ordinary text, the others are special tokens.
+    pub const FIRST_SPECIAL: u32 = 199998;
     pub const ENDOFTEXT: u32 = 199999;
     pub const MESSAGE_USER: u32 = 200000;
     pub const MESSAGE_MODEL: u32 = 200001;
@@ -28,13 +31,15 @@ pub struct TextProcessor {
     pub tokenizer: tokenizers::Tokenizer,
     env: Environment<'static>,
     pub eos: Vec<u32>,
+    /// Compiles JSON schemas to token masks; built on first use.
+    grammars: OnceLock<std::result::Result<llguidance::ParserFactory, String>>,
 }
 
 impl TextProcessor {
     pub fn load(dir: &Path) -> Result<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("loading tokenizer.json: {e}"))?;
         let src = std::fs::read_to_string(dir.join("chat_template.jinja")).context("reading chat_template.jinja")?;
-        Ok(Self { tokenizer, env: make_env(&src)?, eos: vec![tok::END_SAMPLING] })
+        Ok(Self { tokenizer, env: make_env(&src)?, eos: vec![tok::END_SAMPLING], grammars: OnceLock::new() })
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -44,6 +49,54 @@ impl TextProcessor {
 
     pub fn decode(&self, ids: &[u32]) -> String {
         self.tokenizer.decode(ids, false).unwrap_or_default()
+    }
+
+    /// The bytes a token stands for, which may be part of a UTF-8 character. Special tokens give
+    /// their name.
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let s = self.tokenizer.id_to_token(id).unwrap_or_default();
+        if id >= tok::FIRST_SPECIAL {
+            return s.into_bytes();
+        }
+        // the vocabulary spells bytes as printable characters: those of Latin-1 as themselves, the
+        // other 68 as U+0100 and up
+        let printable = |b: u32| matches!(b, 0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff);
+        static OTHER: OnceLock<Vec<u8>> = OnceLock::new();
+        let other = OTHER.get_or_init(|| (0..256u32).filter(|&b| !printable(b)).map(|b| b as u8).collect());
+        s.chars()
+            .flat_map(|c| match c as u32 {
+                b if printable(b) => vec![b as u8],
+                b if (0x100..0x100 + other.len() as u32).contains(&b) => vec![other[b as usize - 0x100]],
+                _ => c.to_string().into_bytes(),
+            })
+            .collect()
+    }
+
+    /// A matcher that allows only JSON text valid under `schema`, then the end of the message.
+    pub fn json_matcher(&self, schema: Json) -> Result<llguidance::Matcher> {
+        let factory = self
+            .grammars
+            .get_or_init(|| {
+                let n = self.tokenizer.get_vocab_size(true) as u32;
+                let words: Vec<Vec<u8>> = (0..n)
+                    .map(|id| {
+                        let b = self.token_bytes(id);
+                        if id >= tok::FIRST_SPECIAL { [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER], &b[..]].concat() } else { b }
+                    })
+                    .collect();
+                let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(n, tok::END_MESSAGE), &words);
+                let env: toktrie::TokEnv = std::sync::Arc::new(toktrie::ApproximateTokEnv::new(trie));
+                let mut f = llguidance::ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
+                f.quiet();
+                Ok(f)
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))?;
+        let m = llguidance::Matcher::new(factory.create_parser(llguidance::api::TopLevelGrammar::from_json_schema(schema)));
+        match m.get_error() {
+            Some(e) => Err(anyhow!("{e}")),
+            None => Ok(m),
+        }
     }
 
     /// Render the checkpoint's chat template.
@@ -191,6 +244,15 @@ impl ResponseParser {
         self.section == Section::Thinking
     }
 
+    pub fn in_text(&self) -> bool {
+        self.section == Section::Text
+    }
+
+    /// Between messages.
+    pub fn is_idle(&self) -> bool {
+        self.section == Section::None
+    }
+
     fn flush_text(&mut self, tp: &TextProcessor, final_: bool, out: &mut Vec<ParseEvent>) {
         if self.pending.is_empty() {
             return;
@@ -331,6 +393,28 @@ mod tests {
             "<|message_tool|>f<|content_text|>42<|end_message|>",
         ];
         assert_eq!(tp.render(&msgs, Some(&tools), None, None).unwrap(), want.concat());
+    }
+
+    #[test]
+    fn token_bytes_spell_the_text() {
+        let Some(tp) = load() else { return };
+        let text = "a\tb\n é 🦀 \u{a0}\u{ad}中文\r\n  x";
+        let bytes: Vec<u8> = tp.encode(text).unwrap().into_iter().flat_map(|t| tp.token_bytes(t)).collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), text);
+    }
+
+    #[test]
+    fn json_schema_masks() {
+        let Some(tp) = load() else { return };
+        let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": false});
+        let mut m = tp.json_matcher(schema).unwrap();
+        for t in tp.encode("{\"a\": 12}").unwrap() {
+            let mask = m.compute_mask().unwrap();
+            assert!(mask.is_allowed(t) && !mask.is_allowed(tok::END_MESSAGE));
+            m.consume_token(t).unwrap();
+        }
+        assert!(m.compute_mask_or_eos().unwrap().is_allowed(tok::END_MESSAGE));
+        assert!(tp.json_matcher(json!({"type": "nonsense"})).is_err());
     }
 
     #[test]

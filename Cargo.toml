@@ -13,6 +13,7 @@ crossterm = "0.28"
 futures = "0.3.34"
 half = "2.7.1"
 hex = "0.4.3"
+llguidance = "1.11.0"
 memmap2 = "0.9.12"
 minijinja = { version = "3", features = ["serde", "json", "builtins", "preserve_order", "loop_controls", "macros", "multi_template"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
@@ -29,6 +30,7 @@ sysinfo = "0.40.4"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
+toktrie = "1.11.0"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

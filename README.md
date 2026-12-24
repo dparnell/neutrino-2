@@ -7,7 +7,7 @@ needs no Python or CUDA.
 **Powered by Neutrino, Fermion Research.**
 
 Neutrino-2 is a text-only looped mixture-of-experts model derived from Inkling-2-Mini: 24 weight
-layers, 13 of which run three times, compressed to 4.84 GB. The engine reads Fermion's weights file
+layers, 12 of which run three times, compressed to 4.84 GB. The engine reads Fermion's weights file
 directly and decodes it inside the shaders. See [docs/FORMAT.md](docs/FORMAT.md) for the format.
 
 ## Quick start

@@ -84,6 +84,46 @@ s, j = call(CHAT, chat("Count from 1 to 9, separated by spaces.", reasoning_effo
 t = j["choices"][0]["message"]["content"]
 check("stop string", "5" in t and "6" not in t, t)
 
+s, j = call(CHAT, chat("What is the capital of France? One word.", reasoning_effort="none", logprobs=True, top_logprobs=3, n=2))
+c = j["choices"]
+lp = [x["logprobs"]["content"] for x in c]
+same = all(b"".join(bytes(t["bytes"]) for t in x["logprobs"]["content"]).decode() == x["message"]["content"] for x in c)
+best = all(len(t["top_logprobs"]) == 3 and abs(t["top_logprobs"][0]["logprob"] - t["logprob"]) < 1e-6 and t["logprob"] <= 0 for l in lp for t in l)
+check("logprobs and n", len(c) == 2 and [x["index"] for x in c] == [0, 1] and same and best and lp[0], lp[0][:1])
+check("n counts the prompt once", j["usage"]["completion_tokens"] >= 2 * len(lp[0]) and j["usage"]["prompt_tokens"] < 100, j["usage"])
+
+ev = stream(CHAT, chat("Name a colour.", reasoning_effort="none", temperature=1, seed=1, n=3, logprobs=True))
+text = ["", "", ""]
+toks = [0, 0, 0]
+for e in ev:
+    for x in e["choices"]:
+        text[x["index"]] += x["delta"].get("content") or ""
+        toks[x["index"]] += len((x["logprobs"] or {}).get("content", []))
+done = [x["finish_reason"] for e in ev for x in e["choices"] if x["finish_reason"]]
+check("streamed n", all(text) and all(toks) and done == ["stop"] * 3, text)
+
+s, j = call("/v1/completions", {"prompt": ["The capital of Italy is", "The capital of Japan is"], "max_tokens": 1, "temperature": 0, "logprobs": 2})
+c = j["choices"]
+check("batched prompts", "Rome" in c[0]["text"] and "Tokyo" in c[1]["text"] and len(c[0]["logprobs"]["top_logprobs"][0]) == 2, c)
+
+schema = {"type": "object", "additionalProperties": False, "required": ["name", "population", "tags", "size"], "properties": {
+    "name": {"type": "string"}, "population": {"type": "integer"}, "size": {"enum": ["small", "large"]},
+    "tags": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}}}
+for effort in "none", "low":
+    s, j = call(CHAT, chat("Tell me about Oslo.", reasoning_effort=effort, max_tokens=3000, response_format={"type": "json_schema", "json_schema": {"name": "city", "schema": schema}}))
+    m = j["choices"][0]
+    try:
+        o = json.loads(m["message"]["content"])
+        ok = set(o) == set(schema["required"]) and type(o["population"]) is int and o["size"] in ("small", "large") and len(o["tags"]) == 2 and o["name"] == "Oslo"
+    except ValueError:
+        ok = False
+    check(f"JSON schema, effort {effort}", ok and m["finish_reason"] == "stop" and ("reasoning_content" in m["message"]) == (effort != "none"), m)
+s, j = call(CHAT, chat("Describe a cat with three properties.", reasoning_effort="none", temperature=1, seed=3, response_format={"type": "json_object"}))
+check("JSON object", j["choices"][0]["finish_reason"] == "stop" and isinstance(json.loads(j["choices"][0]["message"]["content"]), dict), j["choices"][0])
+
+s, j = call(CHAT, chat("x", response_format={"type": "json_schema", "json_schema": {"schema": {"type": "nonsense"}}}))
+check("rejects bad schema", s == 400 and "schema" in j["error"]["message"], j)
+
 img = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]
 for name, body in {"images": chat(img), "no messages": {}, "bad temperature": chat("x", temperature=9), "bad effort": chat("x", reasoning_effort="huge")}.items():
     s, j = call(CHAT, body)

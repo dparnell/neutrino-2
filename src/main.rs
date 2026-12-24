@@ -35,9 +35,9 @@ struct ModelArgs {
     /// Maximum context length (tokens).
     #[arg(long, default_value_t = 32768)]
     ctx: usize,
-    /// Prefill chunk size (tokens per forward pass).
-    #[arg(long, default_value_t = 512)]
-    chunk: usize,
+    /// Prefill chunk size (tokens per forward pass) [default: 512, or 64 on integrated GPUs]
+    #[arg(long)]
+    chunk: Option<usize>,
     /// Do not use the speculative decoding head, even if it is installed.
     #[arg(long)]
     no_draft: bool,
@@ -250,7 +250,7 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
     let tp = Arc::new(text::TextProcessor::load(&m.model_dir)?);
     let gpu = gpu::Gpu::new(m.adapter, m.profile)?;
     tracing::info!("GPU: {} ({:?})", gpu.info.name, gpu.info.backend);
-    let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk, rewind_slack: 2048 };
+    let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk.unwrap_or(if gpu.is_discrete() { 512 } else { 64 }), rewind_slack: 2048 };
     let mut model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;
     if !m.no_draft && draft::path(&m.model_dir).exists() {
         model.load_draft(&gpu, &draft::DraftWeights::open(&m.model_dir)?)?;
@@ -337,7 +337,7 @@ fn run(cli: Cli) -> Result<()> {
             if dump.is_some() {
                 l.model.dump = Some(Vec::new());
             }
-            let step = step.unwrap_or(m.chunk).min(m.chunk);
+            let step = step.unwrap_or(l.model.tm).min(l.model.tm);
             let t0 = std::time::Instant::now();
             let mut last = None;
             let mut pos = 0;
