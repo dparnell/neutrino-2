@@ -177,7 +177,7 @@ pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
     let (tm, nv) = (l.model.tm, l.model.n_vocab);
     let plain = run(l, tm, &[1], 0)?;
     let batches = [1, 2, 3, 4, 5];
-    for (name, chunk, sizes, wrong) in [("other prefill chunks", tm - 100, &[1][..], 0), ("batches", tm, &batches, 0), ("batches with wrong drafts", tm, &batches, 3)] {
+    for (name, chunk, sizes, wrong) in [("other prefill chunks", tm * 4 / 5, &[1][..], 0), ("batches", tm, &batches, 0), ("batches with wrong drafts", tm, &batches, 3)] {
         let other = run(l, chunk, sizes, wrong)?;
         let mut kl = Vec::new();
         for (i, (a, b)) in plain.chunks(nv).zip(other.chunks(nv)).enumerate() {

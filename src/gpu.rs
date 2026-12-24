@@ -679,3 +679,20 @@ impl Gpu {
         self.queue.submit([enc.finish()]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kernel compiles on this machine's driver, for both cache formats.
+    #[test]
+    fn kernels_compile() {
+        for kv8 in [false, true] {
+            match Gpu::new(None, false, kv8) {
+                Ok(g) => println!("compiled {} kernels on {} ({:?})", g.pipelines.len(), g.info.name, g.info.backend),
+                Err(e) if e.to_string().contains("no suitable GPU adapter") => println!("skipped: {e}"),
+                Err(e) => panic!("{e:#}"),
+            }
+        }
+    }
+}

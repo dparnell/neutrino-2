@@ -191,8 +191,6 @@ const MAX_DRAFT: usize = 5;
 /// Stop drafting once the estimated probability that all drafted tokens are right falls below
 /// this: a step and another row cost about 4 ms, a third of a plain decoding step.
 const MIN_CONFIDENCE: f32 = 0.4;
-/// The same for integrated GPUs, where another row costs three quarters of a decoding step.
-const MIN_CONFIDENCE_SLOW: f32 = 0.8;
 /// Prefill chunk while other requests are generating, which wait for it.
 const SHARED_CHUNK: usize = 128;
 /// Copy another sequence's state only if it saves processing this many tokens.
@@ -200,8 +198,8 @@ const MIN_COPY: usize = 64;
 
 /// The confidence needed to draft for `n` requests at once. A pass over more rows takes less time
 /// per row, so that a drafted token has to be likelier to be worth its row.
-fn min_confidence(discrete: bool, n: usize) -> f32 {
-    if discrete { (MIN_CONFIDENCE * 4.0 * n as f32 / (3 + n) as f32).min(0.95) } else { MIN_CONFIDENCE_SLOW }
+fn min_confidence(n: usize) -> f32 {
+    (MIN_CONFIDENCE * 4.0 * n as f32 / (3 + n) as f32).min(0.95)
 }
 
 /// Appended to the reasoning when its token budget runs out.
@@ -643,14 +641,16 @@ impl Engine {
             return Ok(());
         }
         let share = (SHORT as usize - next.len()) / next.len();
-        let least = min_confidence(self.gpu.is_discrete(), next.len());
+        let least = min_confidence(next.len());
+        // on integrated GPUs another row costs almost as much as another pass
+        let drafting = self.model.draft.is_some() && self.gpu.is_discrete();
         let mut rows: Vec<(usize, Vec<u32>)> = Vec::new();
         for (i, id, max) in next {
             let slot = &mut self.slots[i];
             let job = slot.job.as_mut().context("no request")?;
             let max = max.min(MAX_DRAFT).min(share);
             let mut tokens = vec![id];
-            if self.model.draft.is_some() && max > 0 {
+            if drafting && max > 0 {
                 let mut sure = 1.0;
                 let mut n = 0;
                 let steps = self.model.draft(&mut self.gpu, i, id, slot.history.len(), job.batch.part(&job.batch.taps), |s| {
