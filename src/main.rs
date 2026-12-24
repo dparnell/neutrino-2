@@ -111,6 +111,18 @@ enum Cmd {
     },
     /// Compare two logit files, or two directories written by `--dump`.
     Compare { a: PathBuf, b: PathBuf },
+    /// Check that evaluating tokens in batches with wrong drafts gives the logits of plain decoding.
+    CheckBatches {
+        #[command(flatten)]
+        m: ModelArgs,
+        prompt_file: PathBuf,
+        /// Tokens to prefill first.
+        #[arg(long, default_value_t = 1024)]
+        prefill: usize,
+        /// Tokens to compare.
+        #[arg(long, default_value_t = 96)]
+        n: usize,
+    },
     /// List GPU adapters.
     Devices,
     /// Serve the OpenAI-compatible API, the web chat UI and the browser dashboard.
@@ -180,7 +192,7 @@ fn read_f32(p: &Path) -> Result<Vec<f32>> {
     Ok(bytemuck::cast_slice(&b).to_vec())
 }
 
-fn top_k(l: &[f32], k: usize) -> Vec<(usize, f32)> {
+pub(crate) fn top_k(l: &[f32], k: usize) -> Vec<(usize, f32)> {
     let mut idx: Vec<usize> = (0..l.len()).collect();
     idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
     idx.into_iter().take(k).map(|i| (i, l[i])).collect()
@@ -202,9 +214,8 @@ fn compare(a: &[f32], b: &[f32]) -> String {
     format!("max_abs {max:.5} cos {:.7}", cosine(a, b))
 }
 
-fn logit_report(a: &[f32], b: &[f32]) -> String {
-    let ta: Vec<usize> = top_k(a, 5).into_iter().map(|x| x.0).collect();
-    let tb: Vec<usize> = top_k(b, 5).into_iter().map(|x| x.0).collect();
+/// (largest absolute difference, KL divergence of `b` from `a`).
+pub(crate) fn logit_stats(a: &[f32], b: &[f32]) -> (f32, f64) {
     let lse = |x: &[f32]| {
         let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
         m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln()
@@ -214,6 +225,13 @@ fn logit_report(a: &[f32], b: &[f32]) -> String {
         let pa = (x as f64 - la).exp();
         pa * ((x as f64 - la) - (y as f64 - lb))
     }).sum();
+    (a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())), kl)
+}
+
+fn logit_report(a: &[f32], b: &[f32]) -> String {
+    let ta: Vec<usize> = top_k(a, 5).into_iter().map(|x| x.0).collect();
+    let tb: Vec<usize> = top_k(b, 5).into_iter().map(|x| x.0).collect();
+    let (_, kl) = logit_stats(a, b);
     format!("{} | top5 {} | argmax {} | KL {kl:.2e}", compare(a, b), if ta == tb { "same" } else { "DIFFERENT" }, if ta[0] == tb[0] { "same" } else { "DIFFERENT" })
 }
 
@@ -434,6 +452,12 @@ fn run(cli: Cli) -> Result<()> {
             ensure_model(&m, false)?;
             let mut l = load_model(&m)?;
             cli_chat::bench(&mut l, &prompt, n_gen, &batch)
+        }
+        Cmd::CheckBatches { m, prompt_file, prefill, n } => {
+            let mut l = load_model(&m)?;
+            let ids = l.tp.encode(&std::fs::read_to_string(&prompt_file)?)?;
+            anyhow::ensure!(ids.len() >= prefill + n, "the file has only {} tokens", ids.len());
+            cli_chat::check_batches(&mut l, &ids[..prefill + n], prefill)
         }
         Cmd::Devices => {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();

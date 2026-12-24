@@ -155,7 +155,9 @@ pub struct DraftHead {
 fn nf4(gpu: &mut Gpu, rec: &mut Recorder, table: &Buf, zeros: &Buf, w: &QMatrix, x: Slice, y: &Buf, t: u32) {
     let blocks = w.rows / 32;
     let params = [w.cols, blocks, t, w.cols, w.y_stride, 0, 0, 0, 1, 0, 0];
-    gpu.dispatch(rec, K::Q(Fmt::Nf4, t > 1), &params, &[x, w.pay.all(), w.scales.all(), table.all(), y.all(), zeros.all(), zeros.all()], grid(blocks * t.div_ceil(BATCH)));
+    let batched = t > SHORT;
+    let groups = if batched { t.div_ceil(BATCH) } else { t };
+    gpu.dispatch(rec, K::Q(Fmt::Nf4, batched), &params, &[x, w.pay.all(), w.scales.all(), table.all(), y.all(), zeros.all(), zeros.all()], grid(blocks * groups));
 }
 
 impl DraftHead {

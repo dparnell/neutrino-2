@@ -6,7 +6,7 @@
 //! snapshot taken right before that prompt's last token.
 
 use crate::metrics::metrics;
-use crate::model::Model;
+use crate::model::{Model, Output, Want};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::text::{ParseEvent, ResponseParser, TextProcessor, tok};
 use anyhow::{Context, bail};
@@ -87,7 +87,7 @@ pub fn spawn(gpu: crate::gpu::Gpu, model: Model, tp: Arc<TextProcessor>) -> Engi
     std::thread::Builder::new()
         .name("neutrino-engine".into())
         .spawn(move || {
-            let mut engine = Engine { gpu, model, tp: tpc, history: Vec::new() };
+            let mut engine = Engine { gpu, model, tp: tpc, history: Vec::new(), batch: Batch::default(), drafted: 0, accepted: 0 };
             while let Ok(req) = rx.recv() {
                 let events = req.events.clone();
                 let id = req.id;
@@ -115,7 +115,38 @@ struct Engine {
     tp: Arc<TextProcessor>,
     /// Tokens the model state holds.
     history: Vec<u32>,
+    /// The last forward pass, whose later rows may be the drafted continuation.
+    batch: Batch,
+    /// Drafted tokens of the current request, and how many of them were used.
+    drafted: usize,
+    accepted: usize,
 }
+
+/// Results of a forward pass over a token and the drafted tokens after it.
+#[derive(Default)]
+struct Batch {
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+    taps: Vec<f32>,
+    /// The last row that is part of the history.
+    row: usize,
+}
+
+impl Batch {
+    fn new(tokens: Vec<u32>, out: Output) -> Self {
+        Self { tokens, logits: out.logits, taps: out.taps, row: 0 }
+    }
+    fn part<'a>(&self, v: &'a [f32]) -> &'a [f32] {
+        let n = v.len() / self.tokens.len();
+        &v[self.row * n..(self.row + 1) * n]
+    }
+}
+
+/// Most tokens drafted per forward pass.
+const MAX_DRAFT: usize = 7;
+/// Stop drafting once the estimated probability that all drafted tokens are right falls below
+/// this: another row costs about a quarter of the time a token takes.
+const MIN_CONFIDENCE: f32 = 0.3;
 
 /// Appended to the reasoning when its token budget runs out.
 const WRAP_UP: &str = "\n\nI have thought about this enough; now I will write the final answer.";
@@ -174,7 +205,9 @@ impl Engine {
             metrics().progress(req.id, pos - cached, prompt.len() - cached);
         }
         self.model.snapshot(&self.gpu, pos);
-        let logits = self.model.forward(&mut self.gpu, &prompt[end..], end, true)?.context("no logits")?;
+        let out = self.model.run(&mut self.gpu, &prompt[end..], end, Want::Last)?.context("no logits")?;
+        let logits = out.logits.clone();
+        self.batch = Batch::new(vec![prompt[end]], out);
         self.history.push(prompt[end]);
         let prefill_s = t0.elapsed().as_secs_f64();
         metrics().prefilled(req.id, cached, prompt.len() - cached);
@@ -188,8 +221,41 @@ impl Engine {
         self.generate(&req, logits, cached, prefill_s)
     }
 
+    /// Append `id` to the sequence and return the logits after it. Runs the model only if `id` is
+    /// not the token that was drafted for this position; then drafts up to `max_draft` more tokens
+    /// and evaluates them in the same pass.
+    fn advance(&mut self, id: u32, max_draft: usize, logits: &mut Vec<f32>) -> anyhow::Result<()> {
+        let b = &mut self.batch;
+        if b.tokens.get(b.row + 1) == Some(&id) {
+            b.row += 1;
+            self.accepted += 1;
+        } else {
+            let pos = self.history.len();
+            let mut tokens = vec![id];
+            let max = max_draft.min(MAX_DRAFT).min(self.model.ctx - pos - 1);
+            if self.model.draft.is_some() && max > 0 {
+                let mut sure = 1.0;
+                let mut n = 0;
+                let steps = self.model.draft(&mut self.gpu, id, pos, b.part(&b.taps), |s| {
+                    sure *= s.confidence;
+                    n += (sure >= MIN_CONFIDENCE) as usize;
+                    sure >= MIN_CONFIDENCE && n < max
+                })?;
+                tokens.extend(steps[..n].iter().map(|s| s.token));
+                self.drafted += n;
+            }
+            let out = self.model.run(&mut self.gpu, &tokens, pos, Want::All)?.context("no logits")?;
+            self.batch = Batch::new(tokens, out);
+        }
+        self.history.push(id);
+        logits.clear();
+        logits.extend_from_slice(self.batch.part(&self.batch.logits));
+        Ok(())
+    }
+
     fn generate(&mut self, req: &GenRequest, mut logits: Vec<f32>, cached: usize, prefill_s: f64) -> anyhow::Result<()> {
         let mut sampler = Sampler::new(req.sampling.clone());
+        (self.drafted, self.accepted) = (0, 0);
         for &t in &req.prompt {
             sampler.observe(t);
         }
@@ -330,9 +396,7 @@ impl Engine {
                 }
                 break;
             }
-            let pos = self.history.len();
-            logits = self.model.forward(&mut self.gpu, &[id], pos, true)?.context("no logits")?;
-            self.history.push(id);
+            self.advance(id, req.max_tokens - n - 1, &mut logits)?;
         }
         if finish != FinishReason::Stop || emitted < content.len() {
             // flush held-back text when no stop string matched
@@ -342,13 +406,15 @@ impl Engine {
         }
         let decode_s = t1.elapsed().as_secs_f64();
         tracing::info!(
-            "prompt {} tok ({} cached) in {:.2} s | generated {} tok in {:.2} s ({:.1} tok/s) | {}",
+            "prompt {} tok ({} cached) in {:.2} s | generated {} tok in {:.2} s ({:.1} tok/s, {} of {} drafts used) | {}",
             usage.prompt_tokens,
             usage.cached_tokens,
             prefill_s,
             usage.completion_tokens,
             decode_s,
             usage.completion_tokens as f64 / decode_s.max(1e-9),
+            self.accepted,
+            self.drafted,
             finish.as_str()
         );
         metrics().finished(req.id, finish.as_str(), &usage);

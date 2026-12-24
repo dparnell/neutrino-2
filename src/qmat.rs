@@ -2,8 +2,9 @@
 //!
 //! All formats store 32 rows interleaved ("row block"). A workgroup handles one row block with
 //! 128 threads: 32 rows x 4 column partitions. Each thread decodes its row 64 columns (one
-//! "unit") at a time and multiplies it with either one input vector (decode) or up to
-//! `BATCH` vectors (prefill), so a weight is decoded once per batch.
+//! "unit") at a time and multiplies it with either one input vector (decode and short chunks) or
+//! up to `BATCH` vectors (prefill), so a weight is decoded once per batch. The two sum in a
+//! different order, so their results differ by rounding; decoding always uses the first.
 //!
 //! `x` must already be rotated into the basis the matrix is stored in (`shaders/rot.wgsl`).
 
@@ -195,7 +196,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 ").unwrap();
     // which rows to multiply: `rb`, `cnt`, and per batch slot the input / output row
     s += match (expert, batched) {
-        (false, false) => "    let rb = wg; let x_row = 0u; let y_row = 0u;\n    if (rb >= p.blocks) { return; }\n",
+        (false, false) => "    let rb = wg % p.blocks; let y_row = wg / p.blocks; let x_row = y_row;\n    if (y_row >= p.t) { return; }\n",
         (false, true) => {
             "    let rb = wg % p.blocks; let first = wg / p.blocks * M;\n    if (first >= p.t) { return; }\n    let cnt = min(M, p.t - first);\n    if (lid < M) { rows[lid] = first + lid; }\n    workgroupBarrier();\n"
         }
@@ -210,8 +211,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if fmt == Fmt::AttnIn {
         s += "    let role = select(select(0u, 1u, rb >= 204u), 2u, rb >= 236u) * (p.per_tok / 3u);\n";
         if !batched {
-            s = s.replace("let x_row = 0u;", "");
-            s += "    let x_row = role;\n";
+            s = s.replace("let x_row = y_row;", "");
+            s += "    let x_row = y_row * p.per_tok + role;\n";
         }
     }
     if trellis {

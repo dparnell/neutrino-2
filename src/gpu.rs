@@ -140,15 +140,17 @@ fn kernels() -> Vec<(K, String)> {
             None => (k, s.to_string()),
         })
         .collect();
-    for f in [Fmt::AttnIn, Fmt::Nf4, Fmt::Expert, Fmt::Nf3, Fmt::Head] {
+    for f in [Fmt::AttnIn, Fmt::Nf4, Fmt::Expert] {
         v.extend([false, true].map(|b| (K::Q(f, b), qmat::shader(f, b))));
     }
+    v.extend([Fmt::Nf3, Fmt::Head].map(|f| (K::Q(f, false), qmat::shader(f, false))));
     v
 }
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 
-/// Rows of a chunk that still runs on the kernels made for single tokens.
+/// Rows of a chunk that still runs on the kernels made for single tokens. Each row then gets
+/// exactly the result it would get on its own, so speculative decoding changes nothing.
 pub const SHORT: u32 = 12;
 /// Inputs kept per short convolution: a short chunk and the 3 rows before it fit.
 pub const HIST: u32 = 16;

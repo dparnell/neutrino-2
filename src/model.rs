@@ -565,7 +565,8 @@ impl Model {
         let (nf5, roles) = attn.unwrap_or((0, 1));
         let (zs, zo) = z.map_or((0, 0), |z| (z.1, z.2));
         let params = [w.cols, blocks, t, w.cols, w.y_stride, y_off, w.lora.is_some() as u32, nf5, roles, zs, zo];
-        gpu.dispatch(rec, K::Q(w.fmt, t > 1), &params, &bufs, grid(blocks * t.div_ceil(BATCH)));
+        let batched = t > SHORT;
+        gpu.dispatch(rec, K::Q(w.fmt, batched), &params, &bufs, grid(blocks * if batched { t.div_ceil(BATCH) } else { t }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,16 +767,14 @@ impl Model {
         let mut splits = 0;
         if t <= SHORT {
             // spread the key range over workgroups of at least 256 keys
-            let start = if lw.window > 0 { (pos0 + 1).saturating_sub(lw.window) } else { 0 } / 128 * 128;
-            let span = pos0 + t - start;
+            let span = if lw.window > 0 { (pos0 + t).min(lw.window + 127) } else { pos0 + t };
             splits = span.div_ceil(256).min(MAX_SPLITS);
-            let split_len = span.div_ceil(splits).next_multiple_of(128);
             let alpha = if lw.full { c.log_scaling_alpha } else { 0.0 };
             let f = |x: f64| (x as f32).to_bits();
             gpu.dispatch(
                 &mut rec,
                 K::Attention1,
-                &[pos0, st.cap, lw.window, lw.rel_extent, start, splits, split_len, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(alpha), f(c.log_scaling_n_floor), t, ATTN_IN_ROWS],
+                &[pos0, st.cap, lw.window, lw.rel_extent, MAX_SPLITS, splits, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(alpha), f(c.log_scaling_n_floor), t, ATTN_IN_ROWS],
                 &[a.proj.all(), lw.clip_scales.all(), st.k.all(), st.v.all(), lw.rel_profile.all(), a.part.all()],
                 grid(t * nh * splits),
             );

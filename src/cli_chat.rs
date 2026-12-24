@@ -149,3 +149,46 @@ fn show_profile(gpu: &crate::gpu::Gpu, what: &str, passes: usize) {
         println!("  {:<22} {:>6.1} dispatches {:>9.3} ms", format!("{k:?}"), n as f64 / passes as f64, ms / passes as f64);
     }
 }
+
+/// Compare the logits of `ids[start..]` with plain decoding, evaluated in three other ways: one at
+/// a time after a prefill in other chunks (the control: rounding alone), in batches of 1 to 5, and
+/// in such batches followed by 3 wrong tokens that are dropped again.
+pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
+    let run = |l: &mut Loaded, chunk: usize, sizes: &[usize], wrong: u32| -> Result<Vec<f32>> {
+        l.model.reset(&l.gpu);
+        for (i, c) in ids[..start].chunks(chunk).enumerate() {
+            l.model.forward(&mut l.gpu, c, i * chunk, false)?;
+        }
+        let (mut pos, mut out) = (start, Vec::new());
+        for size in sizes.iter().cycle() {
+            let n = (*size).min(ids.len() - pos);
+            if n == 0 {
+                break;
+            }
+            let mut batch = ids[pos..pos + n].to_vec();
+            batch.extend((1..=wrong).map(|i| i * 1000 + pos as u32));
+            let r = l.model.run(&mut l.gpu, &batch, pos, crate::model::Want::All)?.unwrap();
+            out.extend_from_slice(&r.logits[..n * l.model.n_vocab]);
+            pos += n;
+        }
+        Ok(out)
+    };
+    let (tm, nv) = (l.model.tm, l.model.n_vocab);
+    let plain = run(l, tm, &[1], 0)?;
+    let batches = [1, 2, 3, 4, 5];
+    for (name, chunk, sizes, wrong) in [("other prefill chunks", tm - 100, &[1][..], 0), ("batches", tm, &batches, 0), ("batches with wrong drafts", tm, &batches, 3)] {
+        let other = run(l, chunk, sizes, wrong)?;
+        let mut kl = Vec::new();
+        for (i, (a, b)) in plain.chunks(nv).zip(other.chunks(nv)).enumerate() {
+            let d = crate::logit_stats(a, b).1;
+            kl.push(d);
+            let x = crate::top_k(a, 2);
+            if x[0].0 as u32 != sampler::argmax(b) {
+                println!("  position {}: another top token; margin in plain decoding {:.4}, KL {d:.1e}", start + i, x[0].1 - x[1].1);
+            }
+        }
+        kl.sort_by(f64::total_cmp);
+        println!("{name:<26} KL median {:.1e}, 90% {:.1e}, largest {:.1e}", kl[kl.len() / 2], kl[kl.len() * 9 / 10], kl[kl.len() - 1]);
+    }
+    Ok(())
+}

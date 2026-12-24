@@ -4,7 +4,7 @@
 // The query and relative states are scaled per dimension and L2-clipped here (see scaled_clip).
 //   tau = 1 + alpha * log(max((pos + 1) / n_floor, 1))
 // proj: [t] rows of projections [q 3072 | gate 3072 | rel 384 | ..]; scales: [q 3072 | rel 384]
-struct Params { pos0: u32, cap: u32, window: u32, rel_extent: u32, start: u32, splits: u32, split_len: u32,
+struct Params { pos0: u32, cap: u32, window: u32, rel_extent: u32, max_splits: u32, splits: u32,
                 scale: f32, q_thr: f32, rel_thr: f32, alpha: f32, n_floor: f32, t: u32, stride: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> proj: array<f32>;
@@ -51,8 +51,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (lid < 16u) { rs[lid] = r * f.y; }
     workgroupBarrier();
 
-    let k0 = p.start + split * p.split_len;
-    let k1 = min(pos + 1u, k0 + p.split_len);
+    // the ranges depend only on the token's own position, so that its sums are always rounded alike;
+    // `splits` is enough for every row, and the ranges beyond a row's last key are empty
+    let start = select(0u, (max(pos + 1u, p.window) - p.window) / 128u * 128u, p.window > 0u);
+    let span = pos + 1u - start;
+    let n = min((span + 255u) / 256u, p.max_splits);
+    let split_len = ((span + n - 1u) / n + 127u) / 128u * 128u;
+    let k0 = start + split * split_len;
+    let k1 = min(pos + 1u, k0 + split_len);
     let col = lid / 8u; // vec4 of packed value columns
     let sub_key = lid % 8u;
     var m = NEG_BIG;
