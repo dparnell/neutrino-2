@@ -124,7 +124,7 @@ pub struct Step {
     pub token: u32,
     /// Estimated probability that the main model agrees.
     pub confidence: f32,
-    #[allow(dead_code)]
+    /// Over the head's vocabulary, before the soft cap.
     pub logits: Vec<f32>,
 }
 
@@ -328,10 +328,9 @@ impl DraftHead {
             }
             let r = self.step(gpu, table, head, &h, ctx as u32, out.len() as u32)?;
             let n = c.vocab_ids.len();
-            let logits: Vec<f32> = r[..n].iter().map(|x| (x / c.softcap).tanh() * c.softcap).collect();
-            let best = crate::sampler::argmax(&logits) as usize;
+            let best = crate::sampler::argmax(&r[..n]) as usize;
             token = c.vocab_ids[best];
-            let step = Step { token, confidence: c.confidence(&logits, best, &r[n + D..]), logits };
+            let step = Step { token, confidence: c.confidence(&r[..n], best, &r[n + D..]), logits: r[..n].to_vec() };
             let more = go_on(&step);
             out.push(step);
             if !more {
@@ -347,10 +346,16 @@ impl DraftHead {
 impl Host {
     /// Small MLP over the normalised hidden state and the top probability, entropy and margin.
     fn confidence(&self, logits: &[f32], best: usize, hidden: &[f32]) -> f32 {
-        let top = logits[best];
+        let cap = |x: f32| (x / self.softcap).tanh() * self.softcap;
+        let top = cap(logits[best]);
+        // logits whose probability is below e^-20 of the best one are left out: almost all of them
+        let least = (((top - 20.0) / self.softcap).max(-0.999)).atanh() * self.softcap;
         let (mut z, mut zx, mut second) = (0.0f32, 0.0f32, f32::NEG_INFINITY);
         for (i, &l) in logits.iter().enumerate() {
-            let x = l - top;
+            if l < least {
+                continue;
+            }
+            let x = cap(l) - top;
             let e = x.exp();
             z += e;
             zx += e * x;

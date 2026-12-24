@@ -143,10 +143,10 @@ impl Batch {
 }
 
 /// Most tokens drafted per forward pass.
-const MAX_DRAFT: usize = 7;
+const MAX_DRAFT: usize = 5;
 /// Stop drafting once the estimated probability that all drafted tokens are right falls below
-/// this: another row costs about a quarter of the time a token takes.
-const MIN_CONFIDENCE: f32 = 0.3;
+/// this: a step and another row cost about 4 ms, a third of a plain decoding step.
+const MIN_CONFIDENCE: f32 = 0.4;
 
 /// Appended to the reasoning when its token budget runs out.
 const WRAP_UP: &str = "\n\nI have thought about this enough; now I will write the final answer.";

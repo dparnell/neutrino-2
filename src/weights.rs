@@ -103,18 +103,18 @@ impl Weights {
 
 /// Map a file and parse its JSON header: 8 bytes of magic, u64 LE header length, header.
 pub fn open_container<H: serde::de::DeserializeOwned>(path: &Path, magics: &[&[u8; 8]], what: &str) -> Result<(Mmap, H)> {
-        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        // SAFETY: the file is only read; it must not be truncated while the engine runs.
-        let map = unsafe { Mmap::map(&file)? };
-        if map.len() < 16 || !magics.iter().any(|m| map[..8] == m[..]) {
-            bail!("{} is not {what}", path.display());
-        }
-        let hl = u64::from_le_bytes(map[8..16].try_into().unwrap());
-        if hl > (map.len() - 16) as u64 {
-            bail!("{}: header is truncated", path.display());
-        }
-        let h = serde_json::from_slice(&map[16..16 + hl as usize]).context("parsing the weights header")?;
-        Ok((map, h))
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: the file is only read; it must not be truncated while the engine runs.
+    let map = unsafe { Mmap::map(&file)? };
+    if map.len() < 16 || !magics.iter().any(|m| map[..8] == m[..]) {
+        bail!("{} is not {what}", path.display());
+    }
+    let hl = u64::from_le_bytes(map[8..16].try_into().unwrap());
+    if hl > (map.len() - 16) as u64 {
+        bail!("{}: header is truncated", path.display());
+    }
+    let h = serde_json::from_slice(&map[16..16 + hl as usize]).context("parsing the weights header")?;
+    Ok((map, h))
 }
 
 impl Tensors {

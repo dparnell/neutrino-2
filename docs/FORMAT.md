@@ -108,3 +108,38 @@ coded with r = 7, byte-packed, 4 x 126 bytes per row; tier 3 is raw f32. Tiers 0
 
 **Everything else** is stored plain under `side.*`: norms, routers, short convolutions, sinks, message gates,
 and the attention-residual queries (`side.message_input.query` is `[loop layer][q, k, v, mlp][2304]`).
+
+## The draft head: `neutrino-2-draft-mac-v4.weights`
+
+A three-layer transformer (hidden 2304, 24 heads, 8 KV heads of 128, MLP 9216) that proposes tokens from
+hidden states of the main model. The container is the same, with magic `FEAG3M01`. All matrices are NF4 with
+groups of 128 as above, **without** input rotation. Below, `rms(x) w` is `x / sqrt(mean(x^2) + 1e-6) * w`.
+
+**Taps.** Four hidden states per position: the output of layer applications 17, 29 and 41 (the ends of the three
+loop passes) and the final normalised state. `fuse_ch_weight` `[set][tap][2304]` mixes them per channel:
+
+    fused(set) = rms( sum_j rms(tap_j) tap_norm.j * fuse_ch_weight[set][j] ) norm
+
+Sets 0 to 2 with `E{l}.dflare_norm` feed the context keys and values of layer `l`; set 3 with
+`input_dflare_norm` feeds the first input.
+
+**Input.** To propose the token after `anchor`, which is at position `L` and not yet run by the main model
+(`emb` is the main model's normalised embedding):
+
+    step 0:  h = emb(anchor)     + step_bias + gate_tgt * fused(3) at position L - 1
+    step k:  h = emb(last draft) + step_bias + gate_rec * rms(h_out of step k - 1) rec_norm
+
+**Layer.** Pre-norm attention and SwiGLU (`up * silu(gate)`), with `in_norm` and `post_norm`. Queries and keys
+are RMS-normalised per head (`q_norm`, `k_norm`, 128 values shared by the heads), then rotated by position with
+theta 1e6, pairing channel `i` with `i + 64`. Step `k` is at position `L + k`. It attends to
+
+- context positions `max(0, L - window) .. L`, window 1024, 8192 and 1024 by layer, with keys and values from
+  `k_proj_ctx`, `v_proj_ctx` and `k_norm_ctx` applied to `fused(l)`;
+- its own positions `L .. L + k`, from `k_proj`, `v_proj` and `k_norm`.
+
+**Output.** `rms(h_out) norm.weight` goes through rows 0 to 32767 and the last 58 rows of the main model's head
+(its first and last tier) and the same soft cap. `vocab_ids` maps these 32826 rows to token ids.
+
+**Confidence**, the estimated chance that the main model agrees: with `x` the normalised output followed by the
+top probability, the entropy in nats and the gap between the top two probabilities,
+`sigmoid(conf.w2 . silu(conf.w0 x + conf.b0) + conf.b2)`.

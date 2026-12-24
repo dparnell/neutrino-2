@@ -50,7 +50,7 @@ fn token() -> Option<String> {
 /// Files the runtime reads, plus the licence that must accompany the weights. The repository
 /// also holds weights for other runtimes, which are skipped.
 fn wanted(path: &str) -> bool {
-    [crate::weights::WEIGHTS_FILE, "tokenizer.json", "chat_template.jinja", "config.json", "WEIGHTS_MANIFEST.json", "LICENSE.md", "NOTICE"].contains(&path)
+    [crate::weights::WEIGHTS_FILE, crate::draft::DRAFT_FILE, "tokenizer.json", "chat_template.jinja", "config.json", "WEIGHTS_MANIFEST.json", "LICENSE.md", "NOTICE"].contains(&path)
 }
 
 fn safe_rel(path: &str) -> Result<PathBuf> {
@@ -71,6 +71,15 @@ pub fn is_complete(dir: &Path) -> bool {
 /// Default local directory for a repo: `./models/<name>`.
 pub fn default_dir(repo: &str) -> PathBuf {
     PathBuf::from("models").join(repo.rsplit('/').next().unwrap_or(repo))
+}
+
+/// Download the model and, unless `draft` is false, its speculative decoding head.
+pub async fn download_model(dir: &Path, draft: bool) -> Result<()> {
+    download(DEFAULT_REPO, "main", dir).await?;
+    if draft {
+        download(crate::draft::DRAFT_REPO, "main", &dir.join(crate::draft::DRAFT_DIR)).await?;
+    }
+    Ok(())
 }
 
 pub async fn download(repo: &str, revision: &str, dir: &Path) -> Result<()> {

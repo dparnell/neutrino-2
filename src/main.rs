@@ -59,6 +59,9 @@ enum Cmd {
         revision: String,
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        /// Skip the speculative decoding head.
+        #[arg(long)]
+        no_draft: bool,
     },
     /// Render the chat template for a JSON file {messages, tools?, reasoning_effort?} (debug).
     Template {
@@ -298,14 +301,19 @@ fn ensure_model(m: &ModelArgs, download_flag: bool) -> Result<()> {
             download::DEFAULT_REPO
         );
     }
-    tokio::runtime::Runtime::new()?.block_on(download::download(download::DEFAULT_REPO, "main", &m.model_dir))
+    tokio::runtime::Runtime::new()?.block_on(download::download_model(&m.model_dir, !m.no_draft))
 }
 
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Download { repo, revision, model_dir } => {
+        Cmd::Download { repo, revision, model_dir, no_draft } => {
             let dir = model_dir.unwrap_or_else(|| download::default_dir(&repo));
-            tokio::runtime::Runtime::new()?.block_on(download::download(&repo, &revision, &dir))
+            let rt = tokio::runtime::Runtime::new()?;
+            if repo == download::DEFAULT_REPO && revision == "main" {
+                rt.block_on(download::download_model(&dir, !no_draft))
+            } else {
+                rt.block_on(download::download(&repo, &revision, &dir))
+            }
         }
         Cmd::Template { model_dir, messages } => {
             let tp = text::TextProcessor::load(&model_dir)?;
@@ -356,7 +364,7 @@ fn run(cli: Cli) -> Result<()> {
                     println!("draft {:>7} {:?} confidence {:.3}", d.token, l.tp.decode(&[d.token]), d.confidence);
                 }
                 if let Some(o) = &out {
-                    write_f32(&o.with_extension("draft"), &steps.iter().flat_map(|d| d.logits.clone()).collect::<Vec<_>>())?;
+                    write_f32(&o.with_extension("draft"), &steps.iter().flat_map(|d| d.logits.iter().map(|x| (x / 30.0).tanh() * 30.0)).collect::<Vec<_>>())?;
                 }
             }
             if let Some(o) = out {
