@@ -7,7 +7,8 @@
 // rs:    [t][nh][16] f32 (row stride rs_stride) ; proj: [16][rel_extent] f32 ; sinks: [t][nh] (row stride s_stride)
 // out:   [t][nh][128]
 struct Params { t: u32, nh: u32, nkv: u32, pos0: u32, cap: u32, window: u32, rel_extent: u32, scale: f32,
-                q_stride: u32, rs_stride: u32, s_stride: u32, qblocks: u32 }
+                q_stride: u32, rs_stride: u32, s_stride: u32, qblocks: u32,
+                seq: u32, seqs: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: array<u32>;
@@ -32,7 +33,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     let h = id / p.qblocks;
     let qb = id % p.qblocks;
     let q0 = qb * QT;
-    let kvh = h / (p.nh / p.nkv);
+    let kvh = p.seq * p.nkv + h / (p.nh / p.nkv);
     let nq = min(QT, p.t - q0);
 
     // load queries (scaled) and relative states
@@ -82,7 +83,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
                 let slot = kvh * p.cap + pos % p.cap;
                 if (KV8) {
                     let b = slot * 32u + c / 2u;
-                    let s = p.nkv * p.cap * 32u + slot;
+                    let s = p.seqs * p.nkv * p.cap * 32u + slot;
                     let k = unpack4x8snorm(kc[b]) * bitcast<f32>(kc[s]);
                     let v = unpack4x8snorm(vc[b]) * bitcast<f32>(vc[s]);
                     kv = pack2x16float(select(k.xy, k.zw, c % 2u == 1u));

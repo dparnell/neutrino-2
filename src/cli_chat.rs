@@ -1,5 +1,6 @@
 //! Terminal chat REPL and the throughput benchmark.
 
+use crate::model::Part;
 use crate::{Loaded, engine, metrics, sampler, text};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -95,7 +96,7 @@ pub fn repl(engine: engine::EngineHandle, tp: Arc<text::TextProcessor>, effort: 
 pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize, batches: &[usize]) -> Result<()> {
     let corpus = l.tp.encode(&include_str!("../docs/FORMAT.md").repeat(64))?;
     for &n in lens {
-        l.model.reset(&l.gpu);
+        l.model.reset(&l.gpu, 0);
         let ids = &corpus[..n.min(corpus.len())];
         let t0 = std::time::Instant::now();
         let mut pos = 0;
@@ -155,7 +156,7 @@ fn show_profile(gpu: &crate::gpu::Gpu, what: &str, passes: usize) {
 /// in such batches followed by 3 wrong tokens that are dropped again.
 pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
     let run = |l: &mut Loaded, chunk: usize, sizes: &[usize], wrong: u32| -> Result<Vec<f32>> {
-        l.model.reset(&l.gpu);
+        l.model.reset(&l.gpu, 0);
         for (i, c) in ids[..start].chunks(chunk).enumerate() {
             l.model.forward(&mut l.gpu, c, i * chunk, false)?;
         }
@@ -167,7 +168,7 @@ pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
             }
             let mut batch = ids[pos..pos + n].to_vec();
             batch.extend((1..=wrong).map(|i| i * 1000 + pos as u32));
-            let r = l.model.run(&mut l.gpu, &batch, pos, crate::model::Want::All)?.unwrap();
+            let r = l.model.run(&mut l.gpu, &[Part { seq: 0, pos, tokens: &batch }], crate::model::Want::All)?.unwrap();
             out.extend_from_slice(&r.logits[..n * l.model.n_vocab]);
             pos += n;
         }
@@ -196,7 +197,7 @@ pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
 /// Perplexity of `ids[start..]`, given the tokens before it.
 pub fn perplexity(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
     let (tm, nv) = (l.model.tm, l.model.n_vocab);
-    l.model.reset(&l.gpu);
+    l.model.reset(&l.gpu, 0);
     for (i, c) in ids[..start].chunks(tm).enumerate() {
         l.model.forward(&mut l.gpu, c, i * tm, false)?;
     }
@@ -205,7 +206,7 @@ pub fn perplexity(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
     let last = ids.len() - 1;
     for (i, c) in ids[start..last].chunks(crate::gpu::SHORT as usize).enumerate() {
         let pos = start + i * crate::gpu::SHORT as usize;
-        let out = l.model.run(&mut l.gpu, c, pos, crate::model::Want::All)?.unwrap();
+        let out = l.model.run(&mut l.gpu, &[Part { seq: 0, pos, tokens: c }], crate::model::Want::All)?.unwrap();
         for (j, row) in out.logits.chunks(nv).take(c.len()).enumerate() {
             let next = ids[pos + j + 1];
             nll -= engine::TokenLogprob::new(row, next, 0, 0).logprob as f64;

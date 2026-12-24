@@ -5,7 +5,7 @@
 //! * Every layer: block attention-residual input, attention (sliding or full), post-attention
 //!   short conv, residual (or block start), block attention-residual MLP input, top-8 sigmoid MoE,
 //!   post-MLP short conv, residual.
-//! * Each layer *application* (48 of them) has its own KV cache and conv states.
+//! * Each layer *application* (48 of them) has its own KV cache and conv states, for every sequence.
 //! * Quantised matrices are stored in a rotated basis, so their inputs go through `rot` first.
 //! * Everything, including expert routing, stays on the GPU; the host only reads logits.
 
@@ -45,6 +45,24 @@ pub struct QMatrix {
     /// Floats between output rows.
     pub y_stride: u32,
     pub lora: Option<Buf>, // A [rows, 32]; B is applied by the kernel that prepares the input
+}
+
+/// Consecutive tokens of one sequence in a forward pass.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    pub seq: usize,
+    pub pos: usize,
+    pub tokens: &'a [u32],
+}
+
+/// Placement of a chunk. The kernels for short chunks look rows up in the row table; those for
+/// long ones, which hold a single sequence, use `seq` and `pos0`.
+#[derive(Clone, Copy)]
+struct At {
+    seq: u32,
+    pos0: u32,
+    /// Largest position + 1.
+    end: u32,
 }
 
 /// Which rows of a forward pass to compute logits for.
@@ -247,15 +265,23 @@ pub struct Model {
     pub n_vocab: usize,
     /// Debug: capture each layer application's output.
     pub dump: Option<Vec<Vec<f32>>>,
+    /// Sequences whose state is kept.
+    pub seqs: usize,
+    /// (position, sequence, first row of the sequence, 0) of each row of the current pass.
+    rows: Buf,
+    /// For copies between sequences: large enough for one sequence's part of any cache.
+    copy: Option<Buf>,
     /// Conv histories copied at `snap_pos` (KV caches are position-addressed and need no copy).
     snap: Buf,
     /// Hidden states read by the draft head: [3][tm][D].
     taps: Buf,
-    pub snap_pos: Option<usize>,
+    pub snap_pos: Vec<Option<usize>>,
     rewind_window: usize,
 }
 
 pub struct ModelOptions {
+    /// Sequences to keep state for.
+    pub seqs: usize,
     pub ctx: usize,
     pub chunk: usize,
     pub rewind_slack: usize,
@@ -410,20 +436,21 @@ impl Model {
         tracing::info!("weights uploaded in {:.1} s", t0.elapsed().as_secs_f64());
 
         // per-application state
+        let seqs = opts.seqs;
         let n_apps = Self::app_count(cfg);
         let mut apps = Vec::new();
         for app in 0..n_apps {
             let layer = if app < cfg.num_hidden_layers { app } else { lc.core_start + (app - cfg.num_hidden_layers) % n_loop };
             let full = !cfg.is_local(layer);
             let cap = if full { opts.ctx } else { (cfg.sliding_window_size + opts.chunk + opts.rewind_slack).min(opts.ctx) } as u32;
-            let kv_bytes = cfg.num_key_value_heads as u64 * cap as u64 * if gpu.kv8 { 128 + 4 } else { 128 * 2 };
+            let kv_bytes = seqs as u64 * cfg.num_key_value_heads as u64 * cap as u64 * if gpu.kv8 { 128 + 4 } else { 128 * 2 };
             apps.push(AppState {
                 k: gpu.storage("kcache", kv_bytes),
                 v: gpu.storage("vcache", kv_bytes),
                 cap,
-                hkv: gpu.storage("hist", HIST as u64 * 2048 * 4),
-                ha: gpu.storage("hist", HIST as u64 * D as u64 * 4),
-                hm: gpu.storage("hist", HIST as u64 * D as u64 * 4),
+                hkv: gpu.storage("hist", (seqs * HIST as usize * 2048 * 4) as u64),
+                ha: gpu.storage("hist", (seqs * HIST as usize * D * 4) as u64),
+                hm: gpu.storage("hist", (seqs * HIST as usize * D * 4) as u64),
             });
         }
         let tm = opts.chunk;
@@ -471,6 +498,7 @@ impl Model {
         let snap_bytes: u64 = apps.iter().map(|a| a.hkv.size + a.ha.size + a.hm.size).sum();
         let snap = gpu.storage("snapshot", snap_bytes);
         let zeros = gpu.storage("zeros", 64 * 4);
+        let copy = (seqs > 1).then(|| gpu.storage("copy", apps.iter().map(|a| a.k.size / seqs as u64).max().unwrap()));
         tracing::info!("model GPU buffers: {:.2} GB", crate::metrics::GPU_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9);
         Ok(Self {
             cfg: cfg.clone(),
@@ -494,7 +522,10 @@ impl Model {
             taps: f(3 * tm * D),
             draft: None,
             snap,
-            snap_pos: None,
+            snap_pos: vec![None; seqs],
+            seqs,
+            rows: f(tm * 4),
+            copy,
             rewind_window: opts.chunk + opts.rewind_slack,
         })
     }
@@ -503,43 +534,82 @@ impl Model {
         self.apps.iter().flat_map(|a| [&a.hkv, &a.ha, &a.hm])
     }
 
-    /// Remember the conv state at position `pos` (call when the model has consumed `pos` rows).
-    pub fn snapshot(&mut self, gpu: &Gpu, pos: usize) {
+    /// Copy conv histories: sequence `from` of the live ones or the snapshot to `to` of the other.
+    fn copy_hist(&self, gpu: &Gpu, to_snapshot: bool, from: usize, to: usize) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         let mut off = 0;
         for b in self.hist_bufs() {
-            enc.copy_buffer_to_buffer(&b.raw, 0, &self.snap.raw, off, b.size);
+            let n = b.size / self.seqs as u64;
+            if to_snapshot {
+                enc.copy_buffer_to_buffer(&b.raw, from as u64 * n, &self.snap.raw, off + to as u64 * n, n);
+            } else {
+                enc.copy_buffer_to_buffer(&self.snap.raw, off + from as u64 * n, &b.raw, to as u64 * n, n);
+            }
             off += b.size;
         }
         gpu.queue.submit([enc.finish()]);
-        self.snap_pos = Some(pos);
     }
 
-    /// Rewind to the snapshot if the sliding-window rings still hold its keys; `cur` is the
-    /// number of rows consumed so far.
-    pub fn restore(&mut self, gpu: &Gpu, cur: usize) -> Option<usize> {
-        let sp = self.snap_pos?;
-        if sp > cur || cur - sp > self.rewind_window {
-            return None;
-        }
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        let mut off = 0;
-        for b in self.hist_bufs() {
-            enc.copy_buffer_to_buffer(&self.snap.raw, off, &b.raw, 0, b.size);
-            off += b.size;
-        }
-        gpu.queue.submit([enc.finish()]);
-        Some(sp)
+    /// Remember the conv state of `seq` at position `pos` (call when it has consumed `pos` rows).
+    pub fn snapshot(&mut self, gpu: &Gpu, seq: usize, pos: usize) {
+        self.copy_hist(gpu, true, seq, seq);
+        self.snap_pos[seq] = Some(pos);
     }
 
-    /// Forget all sequence state (conv histories are zeroed; KV caches are masked by position).
-    pub fn reset(&mut self, gpu: &Gpu) {
+    /// Position of the snapshot of `seq`, if the sliding-window rings still hold its keys; `cur`
+    /// is the number of rows consumed so far.
+    pub fn snapshot_at(&self, seq: usize, cur: usize) -> Option<usize> {
+        self.snap_pos[seq].filter(|&sp| sp <= cur && cur - sp <= self.rewind_window)
+    }
+
+    /// Set `to` to the state at the snapshot of `from`, which may be the same sequence or one that
+    /// is still generating.
+    pub fn restore(&mut self, gpu: &Gpu, from: usize, to: usize) {
+        self.copy_hist(gpu, false, from, to);
+        if from != to {
+            let copy = self.copy.as_ref().expect("several sequences");
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let mut part = |b: &Buf, base: u64, n: u64| {
+                enc.copy_buffer_to_buffer(&b.raw, base + from as u64 * n, &copy.raw, 0, n);
+                enc.copy_buffer_to_buffer(&copy.raw, 0, &b.raw, base + to as u64 * n, n);
+            };
+            for a in &self.apps {
+                let heads = self.cfg.num_key_value_heads as u64 * a.cap as u64;
+                for b in [&a.k, &a.v] {
+                    if gpu.kv8 {
+                        part(b, 0, heads * 128);
+                        part(b, self.seqs as u64 * heads * 128, heads * 4);
+                    } else {
+                        part(b, 0, heads * 256);
+                    }
+                }
+            }
+            for b in self.draft.iter().flat_map(|d| d.caches()) {
+                // these are f16 and may be larger than the copy buffer
+                let n = b.size / self.seqs as u64;
+                let mut off = 0;
+                while off < n {
+                    let m = copy.size.min(n - off);
+                    enc.copy_buffer_to_buffer(&b.raw, from as u64 * n + off, &copy.raw, 0, m);
+                    enc.copy_buffer_to_buffer(&copy.raw, 0, &b.raw, to as u64 * n + off, m);
+                    off += m;
+                }
+            }
+            gpu.queue.submit([enc.finish()]);
+            self.snap_pos[to] = self.snap_pos[from];
+            self.copy_hist(gpu, true, to, to);
+        }
+    }
+
+    /// Forget the state of `seq` (conv histories are zeroed; KV caches are masked by position).
+    pub fn reset(&mut self, gpu: &Gpu, seq: usize) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         for b in self.hist_bufs() {
-            enc.clear_buffer(&b.raw, 0, None);
+            let n = b.size / self.seqs as u64;
+            enc.clear_buffer(&b.raw, seq as u64 * n, Some(n));
         }
         gpu.queue.submit([enc.finish()]);
-        self.snap_pos = None;
+        self.snap_pos[seq] = None;
     }
 
     // ---------------------------------------------------------------- dispatch helpers
@@ -599,9 +669,9 @@ impl Model {
 
     /// Store a chunk's last conv inputs (short chunks are stored by the conv kernels themselves).
     #[allow(clippy::too_many_arguments)]
-    fn conv_hist(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, hist: &Buf, c: u32, stride: u32, off: u32, t: u32, pos0: u32) {
+    fn conv_hist(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, hist: &Buf, c: u32, stride: u32, off: u32, t: u32, at: At) {
         if t > SHORT {
-            gpu.dispatch(rec, K::ConvHist, &[t, c, pos0, stride, off], &[x.all(), hist.all()], grid((t.min(HIST) * c).div_ceil(256)));
+            gpu.dispatch(rec, K::ConvHist, &[t, c, at.pos0, stride, off, at.seq], &[x.all(), hist.all()], grid((t.min(HIST) * c).div_ceil(256)));
         }
     }
 
@@ -620,13 +690,13 @@ impl Model {
 
     // ---------------------------------------------------------------- forward
 
-    /// Run `t` new rows (embeddings already normed/injected, in `acts.cur`) at positions pos0..
-    fn run_stack(&mut self, gpu: &mut Gpu, mut rec: Recorder, t: u32, pos0: u32, want: Want) -> Result<Option<Output>> {
+    /// Run `t` new rows (embeddings already normed/injected, in `acts.cur`).
+    fn run_stack(&mut self, gpu: &mut Gpu, mut rec: Recorder, t: u32, at: At, want: Want) -> Result<Option<Output>> {
         let lc = self.cfg.loop_config.clone();
         let n_layers = self.cfg.num_hidden_layers;
         let mut n_apps = 0;
         for l in 0..lc.core_start {
-            rec = self.layer(gpu, rec, l, 0, t, pos0)?;
+            rec = self.layer(gpu, rec, l, 0, t, at)?;
             self.pace(gpu, &mut rec, &mut n_apps, t);
         }
         for pass in 0..lc.num_passes {
@@ -641,7 +711,7 @@ impl Model {
                 gpu.copy_inline(&mut rec, &self.acts.blocks, sb, &self.acts.cur, 0, bytes);
             }
             for l in lc.core_start..lc.core_end {
-                rec = self.layer(gpu, rec, l, pass, t, pos0)?;
+                rec = self.layer(gpu, rec, l, pass, t, at)?;
                 self.pace(gpu, &mut rec, &mut n_apps, t);
             }
             if self.draft.is_some() {
@@ -650,7 +720,7 @@ impl Model {
             }
         }
         for l in lc.core_end..n_layers {
-            rec = self.layer(gpu, rec, l, 0, t, pos0)?;
+            rec = self.layer(gpu, rec, l, 0, t, at)?;
             self.pace(gpu, &mut rec, &mut n_apps, t);
         }
         if want == Want::Nothing && self.draft.is_none() {
@@ -672,7 +742,7 @@ impl Model {
         );
         self.rmsnorm(gpu, &mut rec, &a.fin, &self.final_norm, &a.finn, rows, D as u32, 0);
         if let Some(d) = &self.draft {
-            d.append_context(gpu, &mut rec, &self.tables.nf4, &self.taps, &a.finn, self.tm as u32, t, pos0);
+            d.append_context(gpu, &mut rec, &self.tables.nf4, &self.taps, &a.finn, &self.rows, self.tm as u32, t);
         }
         if want == Want::Nothing {
             gpu.submit(rec);
@@ -716,7 +786,8 @@ impl Model {
         }
     }
 
-    fn layer(&mut self, gpu: &mut Gpu, mut rec: Recorder, l: usize, pass: usize, t: u32, pos0: u32) -> Result<Recorder> {
+    fn layer(&mut self, gpu: &mut Gpu, mut rec: Recorder, l: usize, pass: usize, t: u32, at: At) -> Result<Recorder> {
+        let pos0 = at.pos0;
         let app = self.app_index(l, pass);
         let lc = &self.cfg.loop_config;
         let block = self.cfg.n_layers_per_attn_res_block;
@@ -760,22 +831,22 @@ impl Model {
 
         // ---- attention
         let q_thr = c.qk_l2_clip_threshold;
-        let kv = [t, pos0, st.cap, lw.full as u32, ATTN_IN_ROWS, KV_OFF, (q_thr as f32).to_bits(), eps];
-        gpu.dispatch(&mut rec, K::KvStore, &kv, &[a.proj.all(), lw.kv_taps.all(), a.small.all(), st.hkv.all(), st.k.all(), st.v.all()], grid(t * 16));
-        self.conv_hist(gpu, &mut rec, &a.proj, &st.hkv, 2048, ATTN_IN_ROWS, KV_OFF, t, pos0);
+        let kv = [t, self.seqs as u32, st.cap, lw.full as u32, ATTN_IN_ROWS, KV_OFF, (q_thr as f32).to_bits(), eps];
+        gpu.dispatch(&mut rec, K::KvStore, &kv, &[a.proj.all(), lw.kv_taps.all(), a.small.all(), st.hkv.all(), st.k.all(), st.v.all(), self.rows.all()], grid(t * 16));
+        self.conv_hist(gpu, &mut rec, &a.proj, &st.hkv, 2048, ATTN_IN_ROWS, KV_OFF, t, at);
         let scale = (1.0f32 / 128f32.sqrt()).to_bits();
         let mut splits = 0;
         if t <= SHORT {
             // spread the key range over workgroups of at least 256 keys
-            let span = if lw.window > 0 { (pos0 + t).min(lw.window + 127) } else { pos0 + t };
+            let span = if lw.window > 0 { at.end.min(lw.window + 127) } else { at.end };
             splits = span.div_ceil(256).min(MAX_SPLITS);
             let alpha = if lw.full { c.log_scaling_alpha } else { 0.0 };
             let f = |x: f64| (x as f32).to_bits();
             gpu.dispatch(
                 &mut rec,
                 K::Attention1,
-                &[pos0, st.cap, lw.window, lw.rel_extent, MAX_SPLITS, splits, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(alpha), f(c.log_scaling_n_floor), t, ATTN_IN_ROWS],
-                &[a.proj.all(), lw.clip_scales.all(), st.k.all(), st.v.all(), lw.rel_profile.all(), a.part.all()],
+                &[self.seqs as u32, st.cap, lw.window, lw.rel_extent, MAX_SPLITS, splits, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(alpha), f(c.log_scaling_n_floor), t, ATTN_IN_ROWS],
+                &[a.proj.all(), lw.clip_scales.all(), st.k.all(), st.v.all(), lw.rel_profile.all(), a.part.all(), self.rows.all()],
                 grid(t * nh * splits),
             );
         } else {
@@ -787,7 +858,7 @@ impl Model {
             gpu.dispatch(
                 &mut rec,
                 K::Attention,
-                &[t, nh, c.num_key_value_heads as u32, pos0, st.cap, lw.window, lw.rel_extent, scale, ATTN_IN_ROWS, ATTN_IN_ROWS, SMALL, qblocks],
+                &[t, nh, c.num_key_value_heads as u32, pos0, st.cap, lw.window, lw.rel_extent, scale, ATTN_IN_ROWS, ATTN_IN_ROWS, SMALL, qblocks, at.seq, self.seqs as u32],
                 &[a.proj.all(), st.k.all(), st.v.all(), rel, lw.rel_profile.all(), a.small.all(), a.ao.all()],
                 grid(nh * qblocks),
             );
@@ -805,11 +876,11 @@ impl Model {
         gpu.dispatch(
             &mut rec,
             K::AttnOut,
-            &[t, pos0, boundary as u32, (l / block) as u32 * so],
-            &[a.o.all(), lw.attn_taps.all(), a.cur.all(), st.ha.all(), a.blocks.all(), a.resid.all()],
+            &[t, boundary as u32, (l / block) as u32 * so],
+            &[a.o.all(), lw.attn_taps.all(), a.cur.all(), st.ha.all(), a.blocks.all(), a.resid.all(), self.rows.all()],
             grid((t * d).div_ceil(256)),
         );
-        self.conv_hist(gpu, &mut rec, &a.o, &st.ha, d, d, 0, t, pos0);
+        self.conv_hist(gpu, &mut rec, &a.o, &st.ha, d, d, 0, t, at);
 
         // ---- mixture of experts
         self.attn_res(gpu, &mut rec, &a.blocks, (l / block + 1) as u32, &a.resid, 0, &lw.mlp_q, 0, 1, &a.m, t);
@@ -818,7 +889,7 @@ impl Model {
             self.msg_gate(gpu, &mut rec, lw, &a.m, 0, 3, 1, t)?;
             msrc = Slice { buf: &a.gated, offset: 3 * so as u64 * 4, size: so as u64 * 4 };
         }
-        self.moe(gpu, &mut rec, lw, st, msrc, t, pos0);
+        self.moe(gpu, &mut rec, lw, st, msrc, t, at);
 
         if self.dump.is_some() {
             let bytes = (t * d * 4) as u64;
@@ -835,7 +906,7 @@ impl Model {
     /// short chunk runs its experts directly; a longer one is grouped by expert on the GPU, which
     /// also sizes the dispatches.
     #[allow(clippy::too_many_arguments)]
-    fn moe(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, st: &AppState, x: Slice, t: u32, pos0: u32) {
+    fn moe(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, st: &AppState, x: Slice, t: u32, at: At) {
         let c = &self.cfg;
         let a = &self.acts;
         let d = D as u32;
@@ -873,28 +944,29 @@ impl Model {
         gpu.dispatch(
             rec,
             K::MoeOut,
-            &[t, pos0, topk],
-            &[a.y2.all(), a.route.all(), lw.mlp_taps.all(), a.resid.all(), st.hm.all(), a.mo.all(), a.cur.all()],
+            &[t, topk],
+            &[a.y2.all(), a.route.all(), lw.mlp_taps.all(), a.resid.all(), st.hm.all(), a.mo.all(), a.cur.all(), self.rows.all()],
             grid((t * d).div_ceil(256)),
         );
-        self.conv_hist(gpu, rec, &a.mo, &st.hm, d, d, 0, t, pos0);
+        self.conv_hist(gpu, rec, &a.mo, &st.hm, d, d, 0, t, at);
     }
 
-    /// Run `tokens` at positions pos0..; returns the soft-capped logits of the last one.
+    /// Run `tokens` of sequence 0 at positions pos0..; returns the soft-capped logits of the last.
     pub fn forward(&mut self, gpu: &mut Gpu, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
-        Ok(self.run(gpu, tokens, pos0, if want_logits { Want::Last } else { Want::Nothing })?.map(|o| o.logits))
+        Ok(self.run(gpu, &[Part { seq: 0, pos: pos0, tokens }], if want_logits { Want::Last } else { Want::Nothing })?.map(|o| o.logits))
     }
 
     /// Load the speculative decoding head.
     pub fn load_draft(&mut self, gpu: &Gpu, w: &crate::draft::DraftWeights) -> Result<()> {
-        self.draft = Some(DraftHead::load(gpu, w, self.tm, self.ctx, self.rewind_window - self.tm)?);
+        self.draft = Some(DraftHead::load(gpu, w, self.tm, self.ctx, self.rewind_window - self.tm, self.seqs)?);
         Ok(())
     }
 
-    /// Draft tokens after `anchor`, the next token at position `ctx`; `taps` are the last row's.
-    pub fn draft(&self, gpu: &mut Gpu, anchor: u32, ctx: usize, taps: &[f32], go_on: impl FnMut(&crate::draft::Step) -> bool) -> Result<Vec<crate::draft::Step>> {
+    /// Draft tokens after `anchor`, the next token of `seq` at position `ctx`; `taps` are the last
+    /// row's.
+    pub fn draft(&self, gpu: &mut Gpu, seq: usize, anchor: u32, ctx: usize, taps: &[f32], go_on: impl FnMut(&crate::draft::Step) -> bool) -> Result<Vec<crate::draft::Step>> {
         let d = self.draft.as_ref().context("no draft head loaded")?;
-        d.draft(gpu, &self.tables.nf4, &self.head, anchor, ctx, taps, |id| self.embed(id), go_on)
+        d.draft(gpu, &self.tables.nf4, &self.head, &self.rows, seq, anchor, ctx, taps, |id| self.embed(id), go_on)
     }
 
     /// The embedding of `id` as it enters the first layer.
@@ -904,23 +976,32 @@ impl Model {
         Ok(x)
     }
 
-    /// Run `tokens` at positions pos0.. and return the results of the wanted rows. Rows past the
-    /// ones that turn out to be right may simply be run again: no state needs undoing as long as
-    /// the chunk has at most `SHORT` rows.
-    pub fn run(&mut self, gpu: &mut Gpu, tokens: &[u32], pos0: usize, want: Want) -> Result<Option<Output>> {
-        let t = tokens.len();
-        assert!(want != Want::All || t <= SHORT as usize);
+    /// Run tokens of one or several sequences and return the results of the wanted rows. Rows past
+    /// the ones that turn out to be right may simply be run again: no state needs undoing as long as
+    /// the pass has at most `SHORT` rows. Such rows do not influence each other's results, not even
+    /// their rounding, except through the caches of their own sequence. Longer passes take one part.
+    pub fn run(&mut self, gpu: &mut Gpu, parts: &[Part], want: Want) -> Result<Option<Output>> {
+        let t: usize = parts.iter().map(|p| p.tokens.len()).sum();
+        assert!((want != Want::All && parts.len() == 1) || t <= SHORT as usize);
         assert!(t >= 1 && t <= self.tm, "chunk of {t} rows exceeds the prefill chunk size {}", self.tm);
-        if pos0 + t > self.ctx {
+        let end = parts.iter().map(|p| p.pos + p.tokens.len()).max().unwrap();
+        if end > self.ctx {
             bail!("context length {} exceeded", self.ctx);
         }
         let mut rows = Vec::with_capacity(t * D);
-        for &id in tokens {
-            rows.extend(self.embedding.row(&self.w, id)?);
+        let mut places: Vec<[u32; 4]> = Vec::with_capacity(t);
+        for p in parts {
+            let first = places.len() as u32;
+            for (i, &id) in p.tokens.iter().enumerate() {
+                rows.extend(self.embedding.row(&self.w, id)?);
+                places.push([(p.pos + i) as u32, p.seq as u32, first, 0]);
+            }
         }
+        let at = At { seq: parts[0].seq as u32, pos0: parts[0].pos as u32, end: end as u32 };
+        gpu.queue.write_buffer(&self.rows.raw, 0, bytemuck::cast_slice(&places));
         gpu.queue.write_buffer(&self.acts.embedded.raw, 0, f32_bytes(&rows));
         let mut rec = gpu.recorder();
         self.rmsnorm(gpu, &mut rec, &self.acts.embedded, &self.embed_norm, &self.acts.cur, t as u32, D as u32, 0);
-        self.run_stack(gpu, rec, t as u32, pos0 as u32, want)
+        self.run_stack(gpu, rec, t as u32, at, want)
     }
 }

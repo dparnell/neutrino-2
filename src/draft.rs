@@ -161,8 +161,8 @@ fn nf4(gpu: &mut Gpu, rec: &mut Recorder, table: &Buf, zeros: &Buf, w: &QMatrix,
 }
 
 impl DraftHead {
-    /// `tm`: largest chunk; `slack`: rows the main model may rewind.
-    pub fn load(gpu: &Gpu, w: &DraftWeights, tm: usize, ctx: usize, slack: usize) -> Result<Self> {
+    /// `tm`: largest chunk; `slack`: rows the main model may rewind; `seqs`: sequence slots.
+    pub fn load(gpu: &Gpu, w: &DraftWeights, tm: usize, ctx: usize, slack: usize, seqs: usize) -> Result<Self> {
         let f = |n: &str| w.f32s(n);
         let table = crate::codec::table(&crate::codec::NF4_BITS);
         if f("nf4_centroids")?.iter().zip(&table).any(|(a, b)| (a - b).abs() > 1e-3) {
@@ -186,7 +186,7 @@ impl DraftHead {
             let p = format!("E{l}.");
             let a = |ms: &[&str]| ms.iter().map(|m| format!("{p}{m}")).collect::<Vec<_>>();
             let cap = (window + tm + slack).min(ctx + SHORT as usize) as u32;
-            let kv_bytes = 8 * cap as u64 * 128 * 2;
+            let kv_bytes = seqs as u64 * 8 * cap as u64 * 128 * 2;
             layers.push(Layer {
                 in_norm: vec("draft_norm", &f(&format!("{p}in_norm"))?),
                 post_norm: vec("draft_norm", &f(&format!("{p}post_norm"))?),
@@ -245,35 +245,37 @@ impl DraftHead {
         })
     }
 
-    /// Store the keys and values of `t` context rows at positions pos0.. from the main model's
+    /// Store the keys and values of `t` context rows, placed by `rows`, from the main model's
     /// hidden states: `taps` [3][stride][D] and the normalised final ones `last` [t][D].
     #[allow(clippy::too_many_arguments)]
-    pub fn append_context(&self, gpu: &mut Gpu, rec: &mut Recorder, table: &Buf, taps: &Buf, last: &Buf, stride: u32, t: u32, pos0: u32) {
+    pub fn append_context(&self, gpu: &mut Gpu, rec: &mut Recorder, table: &Buf, taps: &Buf, last: &Buf, rows: &Buf, stride: u32, t: u32) {
         let eps = 1e-6f32.to_bits();
         gpu.dispatch(rec, K::DraftFuse, &[t, stride, eps], &[taps.all(), last.all(), self.mix.all(), self.fuse_norm.all(), self.fused.all()], grid(3 * t));
         for (l, y) in self.layers.iter().enumerate() {
             let size = stride as u64 * D as u64 * 4;
             let x = Slice { buf: &self.fused, offset: l as u64 * size, size };
             nf4(gpu, rec, table, &self.zeros, &y.kv_ctx, x, &self.kv, t);
-            gpu.dispatch(rec, K::DraftKv, &[t, pos0, y.cap, 2 * KV_ROWS, 0, eps], &[self.kv.all(), y.k_norm_ctx.all(), y.k.all(), y.v.all()], grid(16 * t));
+            gpu.dispatch(rec, K::DraftKv, &[t, y.cap, 2 * KV_ROWS, 0, eps], &[self.kv.all(), y.k_norm_ctx.all(), y.k.all(), y.v.all(), rows.all()], grid(16 * t));
         }
     }
 
     /// One pass of the head at position `ctx + depth` with input `h`; returns (logits over its
     /// vocabulary, hidden state, normalised hidden state).
-    fn step(&self, gpu: &mut Gpu, table: &Buf, head: &Head, h: &[f32], ctx: u32, depth: u32) -> Result<Vec<f32>> {
+    #[allow(clippy::too_many_arguments)]
+    fn step(&self, gpu: &mut Gpu, table: &Buf, head: &Head, rows: &Buf, h: &[f32], seq: u32, ctx: u32, depth: u32) -> Result<Vec<f32>> {
         let eps = 1e-6f32.to_bits();
         let pos = ctx + depth;
         let mut rec = gpu.recorder();
         gpu.queue.write_buffer(&self.h.raw, 0, f32_bytes(h));
+        gpu.queue.write_buffer(&rows.raw, 0, bytemuck::cast_slice(&[pos, seq, 0, 0]));
         let rec = &mut rec;
         let d = D as u32;
         gpu.dispatch(rec, K::RmsNorm, &[1, d, d, d, 0, 0, eps, 0], &[self.h.all(), self.layers[0].in_norm.all(), self.x.all()], grid(1));
         for (l, y) in self.layers.iter().enumerate() {
             nf4(gpu, rec, table, &self.zeros, &y.qkv, self.x.all(), &self.proj, 1);
-            gpu.dispatch(rec, K::DraftKv, &[1, pos, y.cap, 0, 3072, eps], &[self.proj.all(), y.k_norm.all(), y.k.all(), y.v.all()], grid(16));
+            gpu.dispatch(rec, K::DraftKv, &[1, y.cap, 0, 3072, eps], &[self.proj.all(), y.k_norm.all(), y.k.all(), y.v.all(), rows.all()], grid(16));
             let start = ctx.saturating_sub(y.window);
-            gpu.dispatch(rec, K::DraftAttn, &[pos, start, y.cap, eps], &[self.proj.all(), y.q_norm.all(), y.k.all(), y.v.all(), self.ao.all()], grid(HEADS as u32));
+            gpu.dispatch(rec, K::DraftAttn, &[pos, start, y.cap, eps, seq], &[self.proj.all(), y.q_norm.all(), y.k.all(), y.v.all(), self.ao.all()], grid(HEADS as u32));
             nf4(gpu, rec, table, &self.zeros, &y.o, self.ao.all(), &self.o, 1);
             gpu.dispatch(rec, K::DraftAddNorm, &[eps], &[self.o.all(), y.post_norm.all(), self.h.all(), self.x.all()], grid(1));
             nf4(gpu, rec, table, &self.zeros, &y.gate_up, self.x.all(), &self.gu, 1);
@@ -294,7 +296,12 @@ impl DraftHead {
         Ok(bytemuck::pod_collect_to_vec(&gpu.read(&self.stage, n + 2 * row)?))
     }
 
-    /// Draft tokens after `anchor`, the token at position `ctx`. `taps` are the hidden states of
+    /// Ring buffers of all sequences.
+    pub fn caches(&self) -> impl Iterator<Item = &Buf> {
+        self.layers.iter().flat_map(|y| [&y.k, &y.v])
+    }
+
+    /// Draft tokens after `anchor`, the token at position `ctx` of sequence `seq`. `taps` are the hidden states of
     /// the row before it, [4][D]; `embed` returns a token's normalised embedding. `go_on` decides
     /// after each step whether to continue.
     #[allow(clippy::too_many_arguments)]
@@ -303,6 +310,8 @@ impl DraftHead {
         gpu: &mut Gpu,
         table: &Buf,
         head: &Head,
+        rows: &Buf,
+        seq: usize,
         anchor: u32,
         ctx: usize,
         taps: &[f32],
@@ -326,7 +335,7 @@ impl DraftHead {
             for i in 0..D {
                 h[i] += c.step_bias[i] + feat[i] * gate[i];
             }
-            let r = self.step(gpu, table, head, &h, ctx as u32, out.len() as u32)?;
+            let r = self.step(gpu, table, head, rows, &h, seq as u32, ctx as u32, out.len() as u32)?;
             let n = c.vocab_ids.len();
             let best = crate::sampler::argmax(&r[..n]) as usize;
             token = c.vocab_ids[best];

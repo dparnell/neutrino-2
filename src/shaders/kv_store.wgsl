@@ -1,9 +1,9 @@
 // Short convolution of the projected keys and values, then normalisation (keys: L2 clip to thr;
-// values: RMS norm) and storage, slot = pos % cap. Layout: packed f16, [kv_head][cap][64] u32; or
-// with KV8 bytes, [kv_head][cap][32] u32, then [kv_head][cap] f32 scales (the largest magnitude).
+// values: RMS norm) and storage at pos % cap. Layout: packed f16, [seq][kv_head][cap][64] u32; or with
+// KV8 bytes, [seq][kv_head][cap][32] u32, then [seq][kv_head][cap] f32 scales (largest magnitude).
 // One workgroup (64 threads x 2 channels) per (token, k or v, head).
 const CHANNELS: u32 = 2048u;
-struct Params { t: u32, pos0: u32, cap: u32, dynamic: u32, x_stride: u32, x_off: u32, thr: f32, eps: f32 }
+struct Params { t: u32, seqs: u32, cap: u32, dynamic: u32, x_stride: u32, x_off: u32, thr: f32, eps: f32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w: array<vec4<f32>>;
@@ -11,6 +11,7 @@ struct Params { t: u32, pos0: u32, cap: u32, dynamic: u32, x_stride: u32, x_off:
 @group(0) @binding(4) var<storage, read_write> hist: array<f32>;
 @group(0) @binding(5) var<storage, read_write> kc: array<u32>;
 @group(0) @binding(6) var<storage, read_write> vc: array<u32>;
+@group(0) @binding(7) var<storage, read> rows: array<vec4<u32>>;
 var<workgroup> red: array<vec2<f32>, 64>; // sum of squares, largest magnitude
 var<workgroup> ys: array<vec2<f32>, 64>;
 
@@ -42,7 +43,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     }
     let ss = red[0].x;
     let gain2 = select(inverseSqrt(ss / 128.0 + p.eps), min(p.thr / (sqrt(ss) + 1e-6), 1.0), hd < 8u);
-    let slot = (hd % 8u) * p.cap + (p.pos0 + t) % p.cap;
+    let slot = (rows[t].y * 8u + hd % 8u) * p.cap + rows[t].x % p.cap;
     if (KV8) {
         let top = max(red[0].y, 1e-20);
         if (lid < 32u) {
@@ -51,7 +52,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         }
         if (lid == 0u) {
             let s = bitcast<u32>(top * gain2);
-            if (hd < 8u) { kc[256u * p.cap + slot] = s; } else { vc[256u * p.cap + slot] = s; }
+            if (hd < 8u) { kc[256u * p.seqs * p.cap + slot] = s; } else { vc[256u * p.seqs * p.cap + slot] = s; }
         }
     } else if (hd < 8u) {
         kc[slot * 64u + lid] = pack2x16float(y * gain2);

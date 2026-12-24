@@ -4,7 +4,7 @@
 // The query and relative states are scaled per dimension and L2-clipped here (see scaled_clip).
 //   tau = 1 + alpha * log(max((pos + 1) / n_floor, 1))
 // proj: [t] rows of projections [q 3072 | gate 3072 | rel 384 | ..]; scales: [q 3072 | rel 384]
-struct Params { pos0: u32, cap: u32, window: u32, rel_extent: u32, max_splits: u32, splits: u32,
+struct Params { seqs: u32, cap: u32, window: u32, rel_extent: u32, max_splits: u32, splits: u32,
                 scale: f32, q_thr: f32, rel_thr: f32, alpha: f32, n_floor: f32, t: u32, stride: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> proj: array<f32>;
@@ -13,6 +13,7 @@ struct Params { pos0: u32, cap: u32, window: u32, rel_extent: u32, max_splits: u
 @group(0) @binding(4) var<storage, read> vc: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> profile: array<f32>;
 @group(0) @binding(6) var<storage, read_write> part: array<f32>;
+@group(0) @binding(7) var<storage, read> rows: array<vec4<u32>>;
 var<workgroup> qs: array<f32, 128>;
 var<workgroup> rs: array<f32, 16>;
 var<workgroup> red: array<vec2<f32>, 128>;
@@ -38,11 +39,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     let id = linear_wg(wid, nwg);
     let row = id / (p.splits * 24u);
     if (row >= p.t) { return; }
-    let pos = p.pos0 + row;
+    let pos = rows[row].x;
     let pb = row * p.stride;
     let h = id / p.splits % 24u;
     let split = id % p.splits;
-    let kvh = h / 3u;
+    let kvh = rows[row].y * 8u + h / 3u;
     // scale and clip the query (x) and the relative states (y)
     let qi = h * 128u + lid;
     let a = proj[pb + qi] * scales[qi];
@@ -88,7 +89,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
                     let k3 = kc[b + c + 3u];
                     s += dot16(k0, 16u * c) + dot16(k1, 16u * c + 16u) + dot16(k2, 16u * c + 32u) + dot16(k3, 16u * c + 48u);
                 }
-                let sb = p.cap * 64u + slot / 4u;
+                let sb = p.seqs * p.cap * 64u + slot / 4u;
                 s *= bitcast<f32>(kc[sb][slot % 4u]);
                 vscale[lid] = bitcast<f32>(vc[sb][slot % 4u]);
             } else {

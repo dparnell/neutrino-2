@@ -1,7 +1,7 @@
 // Attention of the draft head: one query row over the keys at positions start..=pos, one
 // workgroup per head. The query is RMS-normalised per head and rotated here.
 // norm: [128 query scales | 64 rotary frequencies]
-struct Params { pos: u32, start: u32, cap: u32, eps: f32 }
+struct Params { pos: u32, start: u32, cap: u32, eps: f32, seq: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> norm: array<f32>;
@@ -22,7 +22,7 @@ fn dot8(k: vec4<u32>, d: u32) -> f32 {
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let h = wid.x;
-    let kvh = h / 3u;
+    let kvh = p.seq * 8u + h / 3u;
     let a = x[h * 128u + lid];
     red[lid] = a * a;
     workgroupBarrier();

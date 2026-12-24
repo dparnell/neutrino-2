@@ -47,6 +47,9 @@ struct ModelArgs {
     /// Precision of the KV cache: f16, or int8 to halve its size.
     #[arg(long, value_enum, default_value_t = Kv::F16)]
     kv: Kv,
+    /// Requests to serve at the same time. Each needs its own KV cache of `--ctx` tokens.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+    parallel: u8,
     /// Do not use the speculative decoding head, even if it is installed.
     #[arg(long)]
     no_draft: bool,
@@ -271,7 +274,7 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
     let tp = Arc::new(text::TextProcessor::load(&m.model_dir)?);
     let gpu = gpu::Gpu::new(m.adapter, m.profile, m.kv == Kv::Int8)?;
     tracing::info!("GPU: {} ({:?})", gpu.info.name, gpu.info.backend);
-    let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk.unwrap_or(if gpu.is_discrete() { 512 } else { 64 }), rewind_slack: 2048 };
+    let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk.unwrap_or(if gpu.is_discrete() { 512 } else { 64 }), rewind_slack: 2048, seqs: m.parallel as usize };
     let mut model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;
     if !m.no_draft && draft::path(&m.model_dir).exists() {
         model.load_draft(&gpu, &draft::DraftWeights::open(&m.model_dir)?)?;
@@ -366,7 +369,7 @@ fn run(cli: Cli) -> Result<()> {
                 let batched = ids.len().saturating_sub(tail);
                 let n = if pos < batched { step.min(batched - pos) } else { 1 };
                 let want = if pos + n == ids.len() { model::Want::Last } else { model::Want::Nothing };
-                last = l.model.run(&mut l.gpu, &ids[pos..pos + n], pos, want)?;
+                last = l.model.run(&mut l.gpu, &[model::Part { seq: 0, pos, tokens: &ids[pos..pos + n] }], want)?;
                 pos += n;
             }
             let dt = t0.elapsed().as_secs_f64();
@@ -376,7 +379,7 @@ fn run(cli: Cli) -> Result<()> {
             if draft > 0 {
                 let mut n = 0;
                 let t0 = std::time::Instant::now();
-                let steps = l.model.draft(&mut l.gpu, sampler::argmax(&logits), ids.len(), &taps, |_| {
+                let steps = l.model.draft(&mut l.gpu, 0, sampler::argmax(&logits), ids.len(), &taps, |_| {
                     n += 1;
                     n < draft
                 })?;

@@ -1,6 +1,6 @@
 // MoE output: mo[t] = sum_j weight[t, j] * y[t * k + j];  cur = resid + conv(mo).
 const CHANNELS: u32 = 2304u;
-struct Params { t: u32, pos0: u32, k: u32 }
+struct Params { t: u32, k: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> y: array<f32>;
 @group(0) @binding(2) var<storage, read> route: array<vec2<u32>>;
@@ -9,6 +9,7 @@ struct Params { t: u32, pos0: u32, k: u32 }
 @group(0) @binding(5) var<storage, read_write> hist: array<f32>;
 @group(0) @binding(6) var<storage, read_write> mo: array<f32>;
 @group(0) @binding(7) var<storage, read_write> cur: array<f32>;
+@group(0) @binding(8) var<storage, read> rows: array<vec4<u32>>;
 
 fn input(t: u32, c: u32) -> f32 {
     var s = 0.0;
