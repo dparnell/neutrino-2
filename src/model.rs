@@ -11,6 +11,7 @@
 
 use crate::codec::{self, Embedding};
 use crate::config::TextConfig;
+use crate::draft::DraftHead;
 use crate::gpu::{Buf, Gpu, HIST, K, Recorder, SHORT, Slice, Wg, grid};
 use crate::qmat::{ATTN_IN_ROWS, BATCH, EXPERT_BLOCKS, Fmt, GATE_OFF, KV_OFF, REL_OFF, SMALL};
 use crate::weights::Weights;
@@ -22,26 +23,45 @@ pub fn f32_bytes(v: &[f32]) -> &[u8] {
 }
 
 /// A dense f16 matrix [n, k].
-struct Matrix {
-    buf: Buf,
-    n: u32,
-    k: u32,
+pub struct Matrix {
+    pub buf: Buf,
+    pub n: u32,
+    pub k: u32,
 }
 
 /// Rotation of the inputs of quantised matrices: `k` blocks of `n`.
-struct Rot {
-    sg: Buf,
-    q: Buf,
+pub struct Rot {
+    pub sg: Buf,
+    pub q: Buf,
 }
 
 /// A quantised matrix (inputs in the rotated basis) with an optional low-rank correction.
-struct QMatrix {
-    fmt: Fmt,
-    pay: Buf,
-    scales: Buf,
-    cols: u32,
-    rows: u32,
-    lora: Option<Buf>, // A [rows, 32]; B is applied by the kernel that prepares the input
+pub struct QMatrix {
+    pub fmt: Fmt,
+    pub pay: Buf,
+    pub scales: Buf,
+    pub cols: u32,
+    pub rows: u32,
+    /// Floats between output rows.
+    pub y_stride: u32,
+    pub lora: Option<Buf>, // A [rows, 32]; B is applied by the kernel that prepares the input
+}
+
+/// Which rows of a forward pass to compute logits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Nothing,
+    Last,
+    /// Every row; at most `SHORT`.
+    All,
+}
+
+/// Results of a forward pass for each wanted row.
+pub struct Output {
+    /// [rows][n_vocab], soft-capped.
+    pub logits: Vec<f32>,
+    /// [rows][4][D]: hidden states for the draft head (empty without one).
+    pub taps: Vec<f32>,
 }
 
 struct Loader<'a> {
@@ -187,18 +207,18 @@ struct Acts {
 }
 
 /// The output head: four tiers of rows in frequency order.
-struct Head {
-    rot: Rot,
-    t1: QMatrix,
+pub struct Head {
+    pub rot: Rot,
+    pub t1: QMatrix,
     t2: QMatrix,
     t3: QMatrix,
-    t0: Matrix,
+    pub t0: Matrix,
     row_of: Buf,
 }
 
 /// Decode tables bound by the quantised kernels.
-struct Tables {
-    nf4: Buf, // byte -> two weights
+pub struct Tables {
+    pub nf4: Buf, // byte -> two weights
     nf5: Buf,
     nf3: Buf,
     experts: Buf,
@@ -211,12 +231,15 @@ pub struct Model {
     embedding: Embedding,
     layers: Vec<LayerW>,
     embed_norm: Buf,
+    embed_norm_host: Vec<f32>,
     final_norm: Buf,
     final_q: Buf,
     msg_q: Buf, // [loop layers][4][D] (q, k, v, mlp)
-    head: Head,
-    tables: Tables,
+    pub head: Head,
+    pub tables: Tables,
     zeros: Buf,
+    /// The speculative decoding head, if loaded.
+    pub draft: Option<DraftHead>,
     apps: Vec<AppState>,
     acts: Acts,
     pub tm: usize,
@@ -226,6 +249,8 @@ pub struct Model {
     pub dump: Option<Vec<Vec<f32>>>,
     /// Conv histories copied at `snap_pos` (KV caches are position-addressed and need no copy).
     snap: Buf,
+    /// Hidden states read by the draft head: [3][tm][D].
+    taps: Buf,
     pub snap_pos: Option<usize>,
     rewind_window: usize,
 }
@@ -236,13 +261,18 @@ pub struct ModelOptions {
     pub rewind_slack: usize,
 }
 
-const D: usize = 2304;
+pub const D: usize = 2304;
 /// Workgroups per head in single-token attention (`gate_rot.wgsl` merges at most 16).
 const MAX_SPLITS: u32 = 16;
 /// Largest prefill chunk: keeps the expert dispatch below 65535 workgroups.
 pub const MAX_CHUNK: usize = 1024;
 /// Layer applications per submission while prefilling (OS watchdogs reset long submissions).
 const APPS_PER_SUBMIT: usize = 6;
+
+/// y[y_off..] = W x[x_off..] for one row (dense f16 weights).
+pub fn gemv(gpu: &mut Gpu, rec: &mut Recorder, w: &Matrix, x: &Buf, x_off: u32, y: &Buf, y_off: u32) {
+    gpu.dispatch(rec, K::Gemv, &[w.k, w.n, x_off, y_off], &[x.all(), w.buf.all(), y.all()], grid(w.n.div_ceil(4)));
+}
 
 impl Model {
     pub fn app_count(cfg: &TextConfig) -> usize {
@@ -323,6 +353,7 @@ impl Model {
                     scales: ld.join(&order.map(|m| am(m, "sc")))?,
                     cols: D as u32,
                     rows: ATTN_IN_ROWS,
+                    y_stride: ATTN_IN_ROWS,
                     lora: a_of("q")?,
                 },
                 kv_bits,
@@ -333,7 +364,7 @@ impl Model {
                 window: if full { 0 } else { cfg.sliding_window_size as u32 },
                 o_rot: ld.rot(&format!("L{l:02}."), ".o_in")?,
                 o_dense: ld.stack("o_dense", &[b_of("o")], 3072)?,
-                wo: QMatrix { fmt: Fmt::Nf4, pay: ld.raw(&am("o", "pay"))?, scales: ld.raw(&am("o", "sc"))?, cols: 3072, rows: D as u32, lora: a_of("o")? },
+                wo: QMatrix { fmt: Fmt::Nf4, pay: ld.raw(&am("o", "pay"))?, scales: ld.raw(&am("o", "sc"))?, cols: 3072, rows: D as u32, y_stride: D as u32, lora: a_of("o")? },
                 attn_taps: gpu.storage_init("attn_taps", f32_bytes(&ld.taps(&format!("{p}post_attention_convolution.conv1d.weight"))?)),
                 mlp_norm: gpu.storage_init("mlp_norm", f32_bytes(&w.f32s(&format!("{p}post_attention_layernorm.weight"))?)),
                 router_bias: gpu.storage_init("router_bias", f32_bytes(&bias[l * ne..(l + 1) * ne])),
@@ -353,7 +384,7 @@ impl Model {
         let n_vocab = cfg.unpadded_vocab_size;
         let hm = w.head;
         let t = |fmt, name: &str, sc: &str, rows: usize| -> Result<QMatrix> {
-            Ok(QMatrix { fmt, pay: ld.raw(&format!("head.{name}_pay"))?, scales: ld.raw(&format!("head.{name}_{sc}"))?, cols: D as u32, rows: rows as u32, lora: None })
+            Ok(QMatrix { fmt, pay: ld.raw(&format!("head.{name}_pay"))?, scales: ld.raw(&format!("head.{name}_{sc}"))?, cols: D as u32, rows: rows as u32, y_stride: n_vocab as u32, lora: None })
         };
         let head = Head {
             rot: ld.rot("head.", "")?,
@@ -429,12 +460,12 @@ impl Model {
             actr: f(a * inter),
             y2: f(a * D),
             mo: f(tm * D),
-            fin: f(D),
-            finn: f(D),
-            finr: f(D),
-            rows: f(n_vocab),
-            logits: f(n_vocab),
-            logit_stage: gpu.readback_buffer((n_vocab * 4) as u64),
+            fin: f(tm * D),
+            finn: f(tm * D),
+            finr: f(SHORT as usize * D),
+            rows: f(SHORT as usize * n_vocab),
+            logits: f(SHORT as usize * n_vocab),
+            logit_stage: gpu.readback_buffer((SHORT as usize * (n_vocab + 4 * D) * 4) as u64),
             dbg_stage: gpu.readback_buffer((tm * D * 4) as u64),
         };
         let snap_bytes: u64 = apps.iter().map(|a| a.hkv.size + a.ha.size + a.hm.size).sum();
@@ -445,6 +476,7 @@ impl Model {
             cfg: cfg.clone(),
             layers,
             embed_norm: ld.vec("side.embed_tokens.embed_norm.weight")?,
+            embed_norm_host: w.f32s("side.embed_tokens.embed_norm.weight")?,
             final_norm: ld.vec("side.norm.weight")?,
             final_q: ld.vec("side.final_input.query")?,
             msg_q: ld.vec("side.message_input.query")?,
@@ -459,6 +491,8 @@ impl Model {
             n_vocab,
             w,
             dump: None,
+            taps: f(3 * tm * D),
+            draft: None,
             snap,
             snap_pos: None,
             rewind_window: opts.chunk + opts.rewind_slack,
@@ -510,15 +544,6 @@ impl Model {
 
     // ---------------------------------------------------------------- dispatch helpers
 
-    /// y[y_off..] = W x for one row (dense f16 weights).
-    fn gemv(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &Matrix, x: &Buf, y: &Buf, y_off: u32) {
-        gpu.dispatch(rec, K::Gemv, &[w.k, w.n, 0, y_off], &[x.all(), w.buf.all(), y.all()], grid(w.n.div_ceil(4)));
-    }
-
-    fn rotate(&self, gpu: &mut Gpu, rec: &mut Recorder, r: &Rot, x: &Buf, y: &Buf) {
-        gpu.dispatch(rec, K::Rot, &[1], &[x.all(), r.sg.all(), r.q.all(), y.all()], grid(1));
-    }
-
     /// y[t, y_off..] = W x for rotated inputs `x`; `z` holds the low-rank products (stride, offset).
     #[allow(clippy::too_many_arguments)]
     fn qmatmul(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &QMatrix, x: &Buf, y: &Buf, t: u32, y_off: u32, z: Option<(&Buf, u32, u32)>, attn: Option<(u32, u32)>) {
@@ -539,7 +564,7 @@ impl Model {
         }
         let (nf5, roles) = attn.unwrap_or((0, 1));
         let (zs, zo) = z.map_or((0, 0), |z| (z.1, z.2));
-        let params = [w.cols, blocks, t, w.cols, w.rows, y_off, w.lora.is_some() as u32, nf5, roles, zs, zo];
+        let params = [w.cols, blocks, t, w.cols, w.y_stride, y_off, w.lora.is_some() as u32, nf5, roles, zs, zo];
         gpu.dispatch(rec, K::Q(w.fmt, t > 1), &params, &bufs, grid(blocks * t.div_ceil(BATCH)));
     }
 
@@ -595,8 +620,7 @@ impl Model {
     // ---------------------------------------------------------------- forward
 
     /// Run `t` new rows (embeddings already normed/injected, in `acts.cur`) at positions pos0..
-    /// Returns the logits of the last row if `logits`.
-    fn run_stack(&mut self, gpu: &mut Gpu, mut rec: Recorder, t: u32, pos0: u32, logits: bool) -> Result<Option<Vec<f32>>> {
+    fn run_stack(&mut self, gpu: &mut Gpu, mut rec: Recorder, t: u32, pos0: u32, want: Want) -> Result<Option<Output>> {
         let lc = self.cfg.loop_config.clone();
         let n_layers = self.cfg.num_hidden_layers;
         let mut n_apps = 0;
@@ -619,40 +643,68 @@ impl Model {
                 rec = self.layer(gpu, rec, l, pass, t, pos0)?;
                 self.pace(gpu, &mut rec, &mut n_apps, t);
             }
+            if self.draft.is_some() {
+                let stride = (self.tm * D * 4) as u64;
+                gpu.copy_inline(&mut rec, &self.acts.cur, 0, &self.taps, pass as u64 * stride, (t as usize * D * 4) as u64);
+            }
         }
         for l in lc.core_end..n_layers {
             rec = self.layer(gpu, rec, l, 0, t, pos0)?;
             self.pace(gpu, &mut rec, &mut n_apps, t);
         }
-        if !logits {
+        if want == Want::Nothing && self.draft.is_none() {
             gpu.submit(rec);
             return Ok(None);
         }
-        // final: attention residual over the 4 blocks + cur (last row only), norm, unembed
+        // final: attention residual over the 4 blocks + cur, norm. The draft head reads all rows,
+        // the output head only the wanted ones.
+        let n = if want == Want::All { t } else { 1 };
+        let (rows, first) = if self.draft.is_some() || want == Want::All { (t, 0) } else { (1, t - 1) };
         let a = &self.acts;
         let packed = (0u32..4).fold(0u32, |acc, s| acc | (s << (4 * s)));
         gpu.dispatch(
             &mut rec,
             K::AttnRes,
-            &[1, D as u32, 4, 1, packed, 0, (self.tm * D) as u32, 0, 1e-6f32.to_bits(), 0, t - 1],
+            &[rows, D as u32, 4, 1, packed, 0, (self.tm * D) as u32, 0, 1e-6f32.to_bits(), 0, first],
             &[a.blocks.all(), a.cur.all(), self.final_q.all(), a.fin.all()],
-            grid(1),
+            grid(rows),
         );
-        let eps = self.cfg.rms_norm_eps as f32;
-        gpu.dispatch(&mut rec, K::RmsNorm, &[1, D as u32, D as u32, D as u32, 0, 0, eps.to_bits(), 0], &[a.fin.all(), self.final_norm.all(), a.finn.all()], grid(1));
+        self.rmsnorm(gpu, &mut rec, &a.fin, &self.final_norm, &a.finn, rows, D as u32, 0);
+        if let Some(d) = &self.draft {
+            d.append_context(gpu, &mut rec, &self.tables.nf4, &self.taps, &a.finn, self.tm as u32, t, pos0);
+        }
+        if want == Want::Nothing {
+            gpu.submit(rec);
+            return Ok(None);
+        }
         let h = &self.head;
-        self.rotate(gpu, &mut rec, &h.rot, &a.finn, &a.finr);
-        self.qmatmul(gpu, &mut rec, &h.t1, &a.finr, &a.rows, 1, 0, None, None);
-        self.qmatmul(gpu, &mut rec, &h.t2, &a.finr, &a.rows, 1, h.t1.rows, None, None);
-        self.qmatmul(gpu, &mut rec, &h.t3, &a.finr, &a.rows, 1, h.t1.rows + h.t2.rows, None, None);
-        self.gemv(gpu, &mut rec, &h.t0, &a.finn, &a.rows, h.t1.rows + h.t2.rows + h.t3.rows);
-        let n = self.n_vocab as u32;
+        let row0 = rows - n;
+        gpu.dispatch(&mut rec, K::Rot, &[n, row0], &[a.finn.all(), h.rot.sg.all(), h.rot.q.all(), a.finr.all()], grid(n));
+        self.qmatmul(gpu, &mut rec, &h.t1, &a.finr, &a.rows, n, 0, None, None);
+        self.qmatmul(gpu, &mut rec, &h.t2, &a.finr, &a.rows, n, h.t1.rows, None, None);
+        self.qmatmul(gpu, &mut rec, &h.t3, &a.finr, &a.rows, n, h.t1.rows + h.t2.rows, None, None);
+        let nv = self.n_vocab as u32;
+        for r in 0..n {
+            gemv(gpu, &mut rec, &h.t0, &a.finn, (row0 + r) * D as u32, &a.rows, r * nv + h.t1.rows + h.t2.rows + h.t3.rows);
+        }
         let cap = (self.cfg.final_logit_softcapping as f32).to_bits();
-        gpu.dispatch(&mut rec, K::Head, &[n, cap], &[a.rows.all(), h.row_of.all(), a.logits.all()], grid(n.div_ceil(256)));
-        let bytes = n as u64 * 4;
+        gpu.dispatch(&mut rec, K::Head, &[nv, cap, n], &[a.rows.all(), h.row_of.all(), a.logits.all()], grid((n * nv).div_ceil(256)));
+        let mut bytes = (n * nv) as u64 * 4;
         gpu.copy_at_end(&mut rec, &a.logits, 0, &a.logit_stage, 0, bytes);
+        if self.draft.is_some() {
+            let row = (D * 4) as u64;
+            for r in (row0..rows).map(|r| r as u64) {
+                for j in 0..4 {
+                    let (src, off) = if j < 3 { (&self.taps, j * self.tm as u64 * row) } else { (&a.finn, 0) };
+                    gpu.copy_at_end(&mut rec, src, off + r * row, &a.logit_stage, bytes, row);
+                    bytes += row;
+                }
+            }
+        }
         gpu.submit(rec);
-        Ok(Some(bytemuck::cast_slice(&gpu.read(&a.logit_stage, bytes)?).to_vec()))
+        let raw = gpu.read(&a.logit_stage, bytes)?;
+        let (logits, taps) = raw.split_at((n * nv) as usize * 4);
+        Ok(Some(Output { logits: bytemuck::pod_collect_to_vec(logits), taps: bytemuck::pod_collect_to_vec(taps) }))
     }
 
     /// While prefilling, submit every few layer applications to keep submissions short.
@@ -831,7 +883,34 @@ impl Model {
 
     /// Run `tokens` at positions pos0..; returns the soft-capped logits of the last one.
     pub fn forward(&mut self, gpu: &mut Gpu, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
+        Ok(self.run(gpu, tokens, pos0, if want_logits { Want::Last } else { Want::Nothing })?.map(|o| o.logits))
+    }
+
+    /// Load the speculative decoding head.
+    pub fn load_draft(&mut self, gpu: &Gpu, w: &crate::draft::DraftWeights) -> Result<()> {
+        self.draft = Some(DraftHead::load(gpu, w, self.tm, self.ctx, self.rewind_window - self.tm)?);
+        Ok(())
+    }
+
+    /// Draft tokens after `anchor`, the next token at position `ctx`; `taps` are the last row's.
+    pub fn draft(&self, gpu: &mut Gpu, anchor: u32, ctx: usize, taps: &[f32], go_on: impl FnMut(&crate::draft::Step) -> bool) -> Result<Vec<crate::draft::Step>> {
+        let d = self.draft.as_ref().context("no draft head loaded")?;
+        d.draft(gpu, &self.tables.nf4, &self.head, anchor, ctx, taps, |id| self.embed(id), go_on)
+    }
+
+    /// The embedding of `id` as it enters the first layer.
+    pub fn embed(&self, id: u32) -> Result<Vec<f32>> {
+        let mut x = self.embedding.row(&self.w, id)?;
+        crate::draft::rms_scale(&mut x, &self.embed_norm_host, self.cfg.rms_norm_eps as f32);
+        Ok(x)
+    }
+
+    /// Run `tokens` at positions pos0.. and return the results of the wanted rows. Rows past the
+    /// ones that turn out to be right may simply be run again: no state needs undoing as long as
+    /// the chunk has at most `SHORT` rows.
+    pub fn run(&mut self, gpu: &mut Gpu, tokens: &[u32], pos0: usize, want: Want) -> Result<Option<Output>> {
         let t = tokens.len();
+        assert!(want != Want::All || t <= SHORT as usize);
         assert!(t >= 1 && t <= self.tm, "chunk of {t} rows exceeds the prefill chunk size {}", self.tm);
         if pos0 + t > self.ctx {
             bail!("context length {} exceeded", self.ctx);
@@ -843,6 +922,6 @@ impl Model {
         gpu.queue.write_buffer(&self.acts.embedded.raw, 0, f32_bytes(&rows));
         let mut rec = gpu.recorder();
         self.rmsnorm(gpu, &mut rec, &self.acts.embedded, &self.embed_norm, &self.acts.cur, t as u32, D as u32, 0);
-        self.run_stack(gpu, rec, t as u32, pos0 as u32, want_logits)
+        self.run_stack(gpu, rec, t as u32, pos0 as u32, want)
     }
 }

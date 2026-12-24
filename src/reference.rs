@@ -4,6 +4,7 @@
 
 use crate::config::TextConfig;
 use crate::codec::{self, Rotation};
+use crate::draft::DraftWeights;
 use crate::weights::{Weights, f16_at};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -14,6 +15,8 @@ pub struct Reference<'a> {
     st: &'a Weights,
     c: TextConfig,
     pub dump: Vec<Vec<f32>>,
+    /// Normalised final hidden states of all rows.
+    final_hidden: M,
     exp_cb: Vec<f32>,
     nf4: Vec<f32>,
     nf5: Vec<f32>,
@@ -25,6 +28,7 @@ impl<'a> Reference<'a> {
             st,
             c: c.clone(),
             dump: Vec::new(),
+            final_hidden: Vec::new(),
             exp_cb: st.f32s("exp_cb128k").expect("codebook"),
             nf4: codec::table(&codec::NF4_BITS),
             nf5: codec::table(&codec::NF5_BITS),
@@ -485,9 +489,142 @@ impl<'a> Reference<'a> {
         }
         let brefs: Vec<&M> = blocks.iter().collect();
         let fin = self.attn_res(&brefs, &h, &self.w("side.final_input.query"), t).remove(0);
-        let hn = self.rms(&fin[(t - 1) * d..], d, Some(&self.w("side.norm.weight")), c.rms_norm_eps as f32);
+        self.final_hidden = self.rms(&fin, d, Some(&self.w("side.norm.weight")), c.rms_norm_eps as f32);
         let sc = c.final_logit_softcapping as f32;
-        Ok(self.head(&hn).iter().map(|s| (s / sc).tanh() * sc).collect())
+        Ok(self.head(&self.final_hidden[(t - 1) * d..]).iter().map(|s| (s / sc).tanh() * sc).collect())
+    }
+}
+
+/// One step of the speculative head.
+pub struct Drafted {
+    pub token: u32,
+    pub confidence: f32,
+    /// Over the head's own vocabulary.
+    pub logits: Vec<f32>,
+}
+
+impl Reference<'_> {
+    /// Greedily draft `n` tokens after `anchor`, which follows the tokens of the last `forward`.
+    pub fn draft(&self, w: &DraftWeights, anchor: u32, n: usize) -> Result<Vec<Drafted>> {
+        let (d, hd, eps) = (2304, 128, 1e-6f32);
+        let f = |n: &str| w.f32s(n);
+        let mat = |name: &str| -> Result<(M, usize, usize)> {
+            let shape = w.get(&format!("{name}.sc"))?.data.len() / 2;
+            let k = if name.ends_with("o_proj") { 3072 } else if name.ends_with("down_proj") { 9216 } else { d };
+            let rows = shape / (k / 128);
+            let (pay, sc) = (w.get(&format!("{name}.pay"))?.data, w.get(&format!("{name}.sc"))?.data);
+            Ok(((0..rows).into_par_iter().flat_map_iter(|r| codec::nf4_row(pay, sc, k, r, &self.nf4)).collect(), rows, k))
+        };
+        let mul = |m: &(M, usize, usize), x: &[f32]| linear_w(x, x.len() / m.2, &m.0, m.1, m.2);
+        // rotary position embedding on split halves
+        let rope = |v: &mut [f32], pos: usize| {
+            for i in 0..hd / 2 {
+                let a = pos as f64 * 1e6f64.powf(-2.0 * i as f64 / hd as f64);
+                let (s, c) = (a.sin() as f32, a.cos() as f32);
+                (v[i], v[i + hd / 2]) = (v[i] * c - v[i + hd / 2] * s, v[i + hd / 2] * c + v[i] * s);
+            }
+        };
+        // normalise each head's 128 channels, then rotate by position
+        let heads = |x: &[f32], norm: &[f32], per_row: usize, pos0: usize| -> M {
+            let mut y = self.rms(x, hd, Some(norm), eps);
+            y.chunks_mut(hd).enumerate().for_each(|(i, v)| rope(v, pos0 + i / per_row));
+            y
+        };
+        // fused features of all context rows, per layer; set 3 feeds the first input
+        let taps: Vec<M> = [Some(17), Some(29), Some(41), None]
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| Ok(self.rms(l.map_or(&self.final_hidden, |l: usize| &self.dump[l]), d, Some(&f(&format!("tap_norm.{i}"))?), eps)))
+            .collect::<Result<_>>()?;
+        let t = taps[0].len() / d;
+        let fw = f("fuse_ch_weight")?;
+        let fuse = |set: usize, norm: &[f32]| -> M {
+            let x: M = (0..t * d).map(|i| (0..4).map(|j| taps[j][i] * fw[(set * 4 + j) * d + i % d]).sum()).collect();
+            self.rms(&x, d, Some(norm), eps)
+        };
+        struct Layer {
+            k: M,
+            v: M,
+            q_proj: (M, usize, usize),
+            k_proj: (M, usize, usize),
+            v_proj: (M, usize, usize),
+            o_proj: (M, usize, usize),
+            mlp: [(M, usize, usize); 3],
+            window: usize,
+        }
+        let mut layers = Vec::new();
+        for l in 0..3 {
+            let p = format!("E{l}.");
+            let x = fuse(l, &f(&format!("{p}dflare_norm"))?);
+            let a = |m: &str| mat(&format!("{p}attn.{m}"));
+            layers.push(Layer {
+                k: heads(&mul(&a("k_proj_ctx")?, &x), &f(&format!("{p}k_norm_ctx"))?, 8, 0),
+                v: mul(&a("v_proj_ctx")?, &x),
+                q_proj: a("q_proj")?,
+                k_proj: a("k_proj")?,
+                v_proj: a("v_proj")?,
+                o_proj: a("o_proj")?,
+                mlp: [mat(&format!("{p}mlp.gate_proj"))?, mat(&format!("{p}mlp.up_proj"))?, mat(&format!("{p}mlp.down_proj"))?],
+                window: w.config.layer_windows[l],
+            });
+        }
+        let emb = codec::Embedding::load(self.st)?;
+        let embed_norm = self.w("side.embed_tokens.embed_norm.weight");
+        let (bias, gate_tgt, gate_rec) = (f("step_bias")?, f("gate_tgt")?, f("gate_rec")?);
+        let mut feat = fuse(3, &f("input_dflare_norm")?)[(t - 1) * d..].to_vec();
+        let mut gate = &gate_tgt;
+        let ids = w.get("vocab_ids")?.to_u32()?;
+        let mut token = anchor;
+        let mut out = Vec::new();
+        for step in 0..n {
+            let e = self.rms(&emb.row(self.st, token)?, d, Some(&embed_norm), self.c.rms_norm_eps as f32);
+            let mut h: M = (0..d).map(|i| e[i] + bias[i] + feat[i] * gate[i]).collect();
+            let pos = t + step;
+            for (l, y) in layers.iter_mut().enumerate() {
+                let p = format!("E{l}.");
+                let x = self.rms(&h, d, Some(&f(&format!("{p}in_norm"))?), eps);
+                let q = heads(&mul(&y.q_proj, &x), &f(&format!("{p}q_norm"))?, 24, pos);
+                y.k.extend(heads(&mul(&y.k_proj, &x), &f(&format!("{p}k_norm"))?, 8, pos));
+                y.v.extend(mul(&y.v_proj, &x));
+                // the window counts context rows; the head's own rows are always visible
+                let start = t.saturating_sub(y.window);
+                let mut ao = vec![0.0; 3072];
+                for (hq, o) in ao.chunks_mut(hd).enumerate() {
+                    let at = |i: usize| (i * 8 + hq / 3) * hd;
+                    let s: Vec<f32> = (start..=pos).map(|i| dot(&q[hq * hd..(hq + 1) * hd], &y.k[at(i)..at(i) + hd]) / (hd as f32).sqrt()).collect();
+                    let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let z: f32 = s.iter().map(|x| (x - m).exp()).sum();
+                    for (i, x) in (start..=pos).zip(&s) {
+                        let p = (x - m).exp() / z;
+                        o.iter_mut().zip(&y.v[at(i)..at(i) + hd]).for_each(|(o, v)| *o += p * v);
+                    }
+                }
+                h.iter_mut().zip(mul(&y.o_proj, &ao)).for_each(|(a, b)| *a += b);
+                let x = self.rms(&h, d, Some(&f(&format!("{p}post_norm"))?), eps);
+                let (g, u) = (mul(&y.mlp[0], &x), mul(&y.mlp[1], &x));
+                let act: M = g.iter().zip(&u).map(|(g, u)| g * u / (1.0 + (-g).exp())).collect();
+                h.iter_mut().zip(mul(&y.mlp[2], &act)).for_each(|(a, b)| *a += b);
+            }
+            let hn = self.rms(&h, d, Some(&f("norm.weight")?), eps);
+            let cap = w.config.final_logit_softcapping;
+            let all = self.head(&hn);
+            let logits: M = ids.iter().map(|&i| (all[i as usize] / cap).tanh() * cap).collect();
+            let best = crate::sampler::argmax(&logits) as usize;
+            let z: f64 = logits.iter().map(|&x| ((x - logits[best]) as f64).exp()).sum();
+            let probs: Vec<f64> = logits.iter().map(|&x| ((x - logits[best]) as f64).exp() / z).collect();
+            let entropy = -probs.iter().map(|&p| if p > 0.0 { p * p.ln() } else { 0.0 }).sum::<f64>();
+            let second = probs.iter().enumerate().filter(|x| x.0 != best).map(|x| *x.1).fold(0.0, f64::max);
+            let mut ci = hn.clone();
+            ci.extend([probs[best] as f32, entropy as f32, (probs[best] - second) as f32]);
+            let c0 = linear_w(&ci, 1, &f("conf.w0")?, 128, d + 3);
+            let (b0, w2) = (f("conf.b0")?, f("conf.w2")?);
+            let c: f32 = c0.iter().zip(&b0).map(|(a, b)| a + b).zip(&w2).map(|(x, w)| w * x / (1.0 + (-x).exp())).sum::<f32>() + f("conf.b2")?[0];
+            token = ids[best];
+            out.push(Drafted { token, confidence: 1.0 / (1.0 + (-c).exp()), logits });
+            feat = self.rms(&h, d, Some(&f("rec_norm")?), eps);
+            gate = &gate_rec;
+        }
+        Ok(out)
     }
 }
 

@@ -78,6 +78,11 @@ pub enum K {
     Swiglu,
     MoeOut,
     Head,
+    DraftFuse,
+    DraftKv,
+    DraftAttn,
+    DraftAddNorm,
+    DraftAct,
     /// Quantised matrix product; `true` for the batched (prefill) variant.
     Q(Fmt, bool),
 }
@@ -107,6 +112,11 @@ const KERNELS: &[(K, &str)] = &[
     (K::Swiglu, wgsl!("rowkit", "swiglu")),
     (K::MoeOut, wgsl!("conv_common", "moe_out")),
     (K::Head, wgsl!("head")),
+    (K::DraftFuse, wgsl!("draft_fuse")),
+    (K::DraftKv, wgsl!("draft_kv")),
+    (K::DraftAttn, wgsl!("draft_attn")),
+    (K::DraftAddNorm, wgsl!("draft_add_norm")),
+    (K::DraftAct, wgsl!("draft_act")),
 ];
 
 /// Constants for the kernels built on `rowkit.wgsl`: rotation shape and threads per workgroup.
@@ -130,10 +140,9 @@ fn kernels() -> Vec<(K, String)> {
             None => (k, s.to_string()),
         })
         .collect();
-    for f in [Fmt::AttnIn, Fmt::Nf4, Fmt::Expert] {
+    for f in [Fmt::AttnIn, Fmt::Nf4, Fmt::Expert, Fmt::Nf3, Fmt::Head] {
         v.extend([false, true].map(|b| (K::Q(f, b), qmat::shader(f, b))));
     }
-    v.extend([Fmt::Nf3, Fmt::Head].map(|f| (K::Q(f, false), qmat::shader(f, false))));
     v
 }
 

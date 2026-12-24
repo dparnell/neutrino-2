@@ -33,7 +33,7 @@ impl DType {
 }
 
 #[derive(Deserialize)]
-struct RawEntry {
+pub struct RawEntry {
     name: String,
     offset: u64,
     nbytes: u64,
@@ -58,6 +58,12 @@ pub struct HeadMeta {
     pub n0: usize,
 }
 
+/// Named tensors in a memory-mapped file.
+pub struct Tensors {
+    map: Mmap,
+    entries: HashMap<String, Entry>,
+}
+
 struct Entry {
     offset: usize,
     nbytes: usize,
@@ -66,8 +72,7 @@ struct Entry {
 }
 
 pub struct Weights {
-    map: Mmap,
-    entries: HashMap<String, Entry>,
+    tensors: Tensors,
     pub config: crate::config::ModelConfig,
     pub head: HeadMeta,
 }
@@ -78,30 +83,49 @@ pub struct View<'a> {
     pub shape: &'a [usize],
 }
 
+impl std::ops::Deref for Weights {
+    type Target = Tensors;
+    fn deref(&self) -> &Tensors {
+        &self.tensors
+    }
+}
+
 impl Weights {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = if dir.is_file() { dir.to_path_buf() } else { dir.join(WEIGHTS_FILE) };
-        let file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let (map, h) = open_container::<Header>(&path, &[MAGIC], "a Neutrino-2 (Mac) weights file")?;
+        if h.format != FORMAT {
+            bail!("unsupported weights format {:?} (expected {FORMAT})", h.format);
+        }
+        Ok(Self { tensors: Tensors::new(map, h.entries)?, config: h.config, head: h.head_meta })
+    }
+}
+
+/// Map a file and parse its JSON header: 8 bytes of magic, u64 LE header length, header.
+pub fn open_container<H: serde::de::DeserializeOwned>(path: &Path, magics: &[&[u8; 8]], what: &str) -> Result<(Mmap, H)> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: the file is only read; it must not be truncated while the engine runs.
         let map = unsafe { Mmap::map(&file)? };
-        if map.len() < 16 || &map[..8] != MAGIC {
-            bail!("{} is not a Neutrino-2 (Mac) weights file", path.display());
+        if map.len() < 16 || !magics.iter().any(|m| map[..8] == m[..]) {
+            bail!("{} is not {what}", path.display());
         }
         let hl = u64::from_le_bytes(map[8..16].try_into().unwrap());
         if hl > (map.len() - 16) as u64 {
             bail!("{}: header is truncated", path.display());
         }
-        let h: Header = serde_json::from_slice(&map[16..16 + hl as usize]).context("parsing the weights header")?;
-        if h.format != FORMAT {
-            bail!("unsupported weights format {:?} (expected {FORMAT})", h.format);
-        }
-        let mut entries = HashMap::with_capacity(h.entries.len());
-        for e in h.entries {
+        let h = serde_json::from_slice(&map[16..16 + hl as usize]).context("parsing the weights header")?;
+        Ok((map, h))
+}
+
+impl Tensors {
+    pub fn new(map: Mmap, raw: Vec<RawEntry>) -> Result<Self> {
+        let mut entries = HashMap::with_capacity(raw.len());
+        for e in raw {
             let dtype = match e.dtype.as_str() {
                 "<f4" => DType::F32,
                 "<f2" => DType::F16,
                 "|u1" => DType::U8,
-                "<u4" => DType::U32,
+                "<u4" | "<i4" => DType::U32,
                 "|i1" => DType::I8,
                 o => bail!("tensor {}: unknown dtype {o}", e.name),
             };
@@ -112,7 +136,7 @@ impl Weights {
             }
             entries.insert(e.name, Entry { offset: e.offset as usize, nbytes: e.nbytes as usize, dtype, shape: e.shape });
         }
-        Ok(Self { map, entries, config: h.config, head: h.head_meta })
+        Ok(Self { map, entries })
     }
 
     pub fn has(&self, name: &str) -> bool {

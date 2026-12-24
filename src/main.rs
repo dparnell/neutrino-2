@@ -2,6 +2,7 @@ mod cli_chat;
 mod codec;
 mod config;
 mod download;
+mod draft;
 mod engine;
 mod gpu;
 mod metrics;
@@ -37,6 +38,9 @@ struct ModelArgs {
     /// Prefill chunk size (tokens per forward pass).
     #[arg(long, default_value_t = 512)]
     chunk: usize,
+    /// Do not use the speculative decoding head, even if it is installed.
+    #[arg(long)]
+    no_draft: bool,
     /// Time every GPU kernel (slows everything down; used by `bench`).
     #[arg(long, hide = true)]
     profile: bool,
@@ -87,6 +91,9 @@ enum Cmd {
         /// Keep only the first N prompt tokens.
         #[arg(long)]
         truncate: Option<usize>,
+        /// Also draft this many tokens with the speculative head; writes `<out>.draft`.
+        #[arg(long, default_value_t = 0)]
+        draft: usize,
     },
     /// Same as `logits` on the CPU reference implementation (slow).
     Reference {
@@ -98,6 +105,9 @@ enum Cmd {
         out: Option<PathBuf>,
         #[arg(long)]
         dump: Option<PathBuf>,
+        /// Also draft this many tokens with the speculative head; writes `<out>.draft`.
+        #[arg(long, default_value_t = 0)]
+        draft: usize,
     },
     /// Compare two logit files, or two directories written by `--dump`.
     Compare { a: PathBuf, b: PathBuf },
@@ -220,7 +230,11 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
     let gpu = gpu::Gpu::new(m.adapter, m.profile)?;
     tracing::info!("GPU: {} ({:?})", gpu.info.name, gpu.info.backend);
     let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk, rewind_slack: 2048 };
-    let model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;
+    let mut model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;
+    if !m.no_draft && draft::path(&m.model_dir).exists() {
+        model.load_draft(&gpu, &draft::DraftWeights::open(&m.model_dir)?)?;
+        tracing::info!("speculative decoding head loaded");
+    }
     Ok(Loaded { gpu, model, tp })
 }
 
@@ -283,7 +297,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{:?}", tp.encode(&s)?);
             Ok(())
         }
-        Cmd::Logits { m, prompt, prompt_file, tail, out, step, dump, truncate } => {
+        Cmd::Logits { m, prompt, prompt_file, tail, out, step, dump, truncate, draft } => {
             let mut l = load_model(&m)?;
             let prompt = match prompt_file {
                 Some(f) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
@@ -299,18 +313,34 @@ fn run(cli: Cli) -> Result<()> {
             }
             let step = step.unwrap_or(m.chunk).min(m.chunk);
             let t0 = std::time::Instant::now();
-            let mut logits = None;
+            let mut last = None;
             let mut pos = 0;
             while pos < ids.len() {
                 let batched = ids.len().saturating_sub(tail);
                 let n = if pos < batched { step.min(batched - pos) } else { 1 };
-                logits = l.model.forward(&mut l.gpu, &ids[pos..pos + n], pos, pos + n == ids.len())?;
+                let want = if pos + n == ids.len() { model::Want::Last } else { model::Want::Nothing };
+                last = l.model.run(&mut l.gpu, &ids[pos..pos + n], pos, want)?;
                 pos += n;
             }
             let dt = t0.elapsed().as_secs_f64();
             println!("forward {dt:.2} s ({:.1} tok/s)", ids.len() as f64 / dt);
-            let logits = logits.context("empty prompt")?;
+            let model::Output { logits, taps } = last.context("empty prompt")?;
             show_top(&l.tp, &logits);
+            if draft > 0 {
+                let mut n = 0;
+                let t0 = std::time::Instant::now();
+                let steps = l.model.draft(&mut l.gpu, sampler::argmax(&logits), ids.len(), &taps, |_| {
+                    n += 1;
+                    n < draft
+                })?;
+                println!("{:.2} ms per draft step", t0.elapsed().as_secs_f64() * 1e3 / draft as f64);
+                for d in &steps {
+                    println!("draft {:>7} {:?} confidence {:.3}", d.token, l.tp.decode(&[d.token]), d.confidence);
+                }
+                if let Some(o) = &out {
+                    write_f32(&o.with_extension("draft"), &steps.iter().flat_map(|d| d.logits.clone()).collect::<Vec<_>>())?;
+                }
+            }
             if let Some(o) = out {
                 write_f32(&o, &logits)?;
             }
@@ -322,7 +352,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Reference { model_dir, prompt, out, dump } => {
+        Cmd::Reference { model_dir, prompt, out, dump, draft } => {
             let tp = text::TextProcessor::load(&model_dir)?;
             let st = weights::Weights::open(&model_dir)?;
             let ids = tp.encode(&prompt)?;
@@ -332,6 +362,17 @@ fn run(cli: Cli) -> Result<()> {
             let logits = r.forward(&ids)?;
             println!("reference forward {:.1} s", t0.elapsed().as_secs_f64());
             show_top(&tp, &logits);
+            if draft > 0 {
+                let dw = draft::DraftWeights::open(&model_dir)?;
+                let mut all = Vec::new();
+                for d in r.draft(&dw, sampler::argmax(&logits), draft)? {
+                    println!("draft {:>7} {:?} confidence {:.3}", d.token, tp.decode(&[d.token]), d.confidence);
+                    all.extend(d.logits);
+                }
+                if let Some(o) = &out {
+                    write_f32(&o.with_extension("draft"), &all)?;
+                }
+            }
             if let Some(o) = out {
                 write_f32(&o, &logits)?;
             }
@@ -353,7 +394,10 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 anyhow::ensure!(i > 0, "no app*.bin dumps found in both directories");
             } else {
-                println!("{}", logit_report(&read_f32(&a)?, &read_f32(&b)?));
+                let (a, b) = (read_f32(&a)?, read_f32(&b)?);
+                // drafts hold one row per token over the head's own vocabulary
+                let row = if a.len() % draft::VOCAB == 0 { draft::VOCAB } else { a.len() };
+                a.chunks(row).zip(b.chunks(row)).for_each(|(a, b)| println!("{}", logit_report(a, b)));
             }
             Ok(())
         }
