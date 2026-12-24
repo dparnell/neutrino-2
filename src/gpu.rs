@@ -89,7 +89,7 @@ macro_rules! wgsl {
 const KERNELS: &[(K, &str)] = &[
     (K::RmsNorm, wgsl!("rmsnorm")),
     (K::Gemv, wgsl!("gemv")),
-    (K::Rot, wgsl!("rot")),
+    (K::Rot, wgsl!("rowkit", "rot")),
     (K::AttnRes, wgsl!("attn_res")),
     (K::GateDown, wgsl!("gate_down")),
     (K::GateMix, wgsl!("gate_mix")),
@@ -112,7 +112,7 @@ const KERNELS: &[(K, &str)] = &[
 /// Constants for the kernels built on `rowkit.wgsl`: rotation shape and threads per workgroup.
 fn row_shape(k: K) -> Option<(u32, u32, u32)> {
     match k {
-        K::AttnIn | K::MlpIn => Some((9, 256, 256)),
+        K::AttnIn | K::MlpIn | K::Rot => Some((9, 256, 256)),
         K::GateRot => Some((3, 1024, 256)),
         K::Swiglu => Some((9, 128, 128)),
         _ => None,

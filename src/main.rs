@@ -223,7 +223,9 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into());
+    // the terminal chat only shows problems, so that log lines do not interleave with replies
+    let level = if matches!(cli.cmd, Cmd::Chat { .. }) { "warn" } else { "info,wgpu_core=warn,wgpu_hal=warn,naga=warn" };
+    let filter = || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into());
     if matches!(cli.cmd, Cmd::Serve { tui: true, .. }) {
         // logs go to the dashboard's log panel instead of the terminal
         tracing_subscriber::fmt()
@@ -242,7 +244,7 @@ fn main() -> Result<()> {
         use tracing_subscriber::prelude::*;
         tracing_subscriber::registry()
             .with(filter())
-            .with(tracing_subscriber::fmt::layer())
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .with(tracing_subscriber::fmt::layer().with_ansi(false).with_target(false).with_timer(tracing_subscriber::fmt::time::Uptime::default()).with_writer(metrics::LogWriter::new))
             .init();
         run(cli)

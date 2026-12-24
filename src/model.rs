@@ -32,8 +32,6 @@ struct Matrix {
 struct Rot {
     sg: Buf,
     q: Buf,
-    k: u32,
-    n: u32,
 }
 
 /// A quantised matrix (inputs in the rotated basis) with an optional low-rank correction.
@@ -91,9 +89,12 @@ impl Loader<'_> {
     }
     fn rot(&self, prefix: &str, suffix: &str) -> Result<Rot> {
         let (sg, q) = (format!("{prefix}sg{suffix}"), format!("{prefix}Q{suffix}"));
-        let k = self.w.get(&q)?.shape[0] as u32;
-        let width = self.w.get(&sg)?.shape[0] as u32;
-        Ok(Rot { sg: self.vec(&sg)?, q: self.vec(&q)?, k, n: width / k })
+        // the kernels are compiled for these shapes (`gpu::row_shape`)
+        let shape = (self.w.get(&q)?.shape[0], self.w.get(&sg)?.shape[0]);
+        if ![(9, 2304), (3, 3072), (9, 1152)].contains(&shape) {
+            bail!("{sg}: unsupported rotation shape {shape:?}");
+        }
+        Ok(Rot { sg: self.vec(&sg)?, q: self.vec(&q)? })
     }
 }
 
@@ -514,8 +515,8 @@ impl Model {
         gpu.dispatch(rec, K::Gemv, &[w.k, w.n, 0, y_off], &[x.all(), w.buf.all(), y.all()], grid(w.n.div_ceil(4)));
     }
 
-    fn rotate(&self, gpu: &mut Gpu, rec: &mut Recorder, r: &Rot, x: &Buf, y: &Buf, t: u32) {
-        gpu.dispatch(rec, K::Rot, &[t, r.k, r.n], &[x.all(), r.sg.all(), r.q.all(), y.all()], grid(t * r.k));
+    fn rotate(&self, gpu: &mut Gpu, rec: &mut Recorder, r: &Rot, x: &Buf, y: &Buf) {
+        gpu.dispatch(rec, K::Rot, &[1], &[x.all(), r.sg.all(), r.q.all(), y.all()], grid(1));
     }
 
     /// y[t, y_off..] = W x for rotated inputs `x`; `z` holds the low-rank products (stride, offset).
@@ -640,7 +641,7 @@ impl Model {
         let eps = self.cfg.rms_norm_eps as f32;
         gpu.dispatch(&mut rec, K::RmsNorm, &[1, D as u32, D as u32, D as u32, 0, 0, eps.to_bits(), 0], &[a.fin.all(), self.final_norm.all(), a.finn.all()], grid(1));
         let h = &self.head;
-        self.rotate(gpu, &mut rec, &h.rot, &a.finn, &a.finr, 1);
+        self.rotate(gpu, &mut rec, &h.rot, &a.finn, &a.finr);
         self.qmatmul(gpu, &mut rec, &h.t1, &a.finr, &a.rows, 1, 0, None, None);
         self.qmatmul(gpu, &mut rec, &h.t2, &a.finr, &a.rows, 1, h.t1.rows, None, None);
         self.qmatmul(gpu, &mut rec, &h.t3, &a.finr, &a.rows, 1, h.t1.rows + h.t2.rows, None, None);
