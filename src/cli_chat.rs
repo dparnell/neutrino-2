@@ -92,7 +92,7 @@ pub fn repl(engine: engine::EngineHandle, tp: Arc<text::TextProcessor>, effort: 
     }
 }
 
-pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize) -> Result<()> {
+pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize, batches: &[usize]) -> Result<()> {
     let corpus = l.tp.encode(&include_str!("../docs/FORMAT.md").repeat(64))?;
     for &n in lens {
         l.model.reset(&l.gpu);
@@ -121,6 +121,20 @@ pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize) -> Result<()> {
             ids.len() as f64 / pf,
             n_gen as f64 / dt
         );
+        // short batches, as used to verify drafted tokens
+        let mut pos = ids.len() + n_gen;
+        for &b in batches {
+            let reps = (n_gen / 2).max(4);
+            l.model.forward(&mut l.gpu, &corpus[..b], pos, true)?;
+            l.gpu.take_profile();
+            let t = std::time::Instant::now();
+            for i in 0..reps {
+                l.model.forward(&mut l.gpu, &corpus[i * b..(i + 1) * b], pos + (i + 1) * b, true)?;
+            }
+            println!("  batch of {b:>2}: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / reps as f64);
+            show_profile(&l.gpu, "batch", reps);
+            pos += (reps + 1) * b;
+        }
     }
     Ok(())
 }

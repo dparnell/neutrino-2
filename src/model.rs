@@ -11,7 +11,7 @@
 
 use crate::codec::{self, Embedding};
 use crate::config::TextConfig;
-use crate::gpu::{Buf, Gpu, K, Recorder, Slice, Wg, grid};
+use crate::gpu::{Buf, Gpu, HIST, K, Recorder, SHORT, Slice, Wg, grid};
 use crate::qmat::{ATTN_IN_ROWS, BATCH, EXPERT_BLOCKS, Fmt, GATE_OFF, KV_OFF, REL_OFF, SMALL};
 use crate::weights::Weights;
 use anyhow::{Context, Result, bail};
@@ -390,9 +390,9 @@ impl Model {
                 k: gpu.storage("kcache", kv_bytes),
                 v: gpu.storage("vcache", kv_bytes),
                 cap,
-                hkv: gpu.storage("hist", 4 * 2048 * 4),
-                ha: gpu.storage("hist", (4 * D * 4) as u64),
-                hm: gpu.storage("hist", (4 * D * 4) as u64),
+                hkv: gpu.storage("hist", HIST as u64 * 2048 * 4),
+                ha: gpu.storage("hist", HIST as u64 * D as u64 * 4),
+                hm: gpu.storage("hist", HIST as u64 * D as u64 * 4),
             });
         }
         let tm = opts.chunk;
@@ -413,7 +413,7 @@ impl Model {
             small: f(tm * SMALL as usize),
             proj: f(tm * ATTN_IN_ROWS as usize),
             ao: f(tm * 3072),
-            part: f(24 * MAX_SPLITS as usize * 130),
+            part: f(SHORT as usize * 24 * MAX_SPLITS as usize * 130),
             gor: f(tm * 3072),
             lora: f(tm * 32),
             o: f(tm * D),
@@ -571,11 +571,11 @@ impl Model {
         Ok(())
     }
 
-    /// Store a chunk's last conv inputs (single rows are stored by the conv kernels themselves).
+    /// Store a chunk's last conv inputs (short chunks are stored by the conv kernels themselves).
     #[allow(clippy::too_many_arguments)]
     fn conv_hist(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, hist: &Buf, c: u32, stride: u32, off: u32, t: u32, pos0: u32) {
-        if t > 1 {
-            gpu.dispatch(rec, K::ConvHist, &[t, c, pos0, stride, off], &[x.all(), hist.all()], grid((t.min(4) * c).div_ceil(256)));
+        if t > SHORT {
+            gpu.dispatch(rec, K::ConvHist, &[t, c, pos0, stride, off], &[x.all(), hist.all()], grid((t.min(HIST) * c).div_ceil(256)));
         }
     }
 
@@ -658,7 +658,7 @@ impl Model {
     /// While prefilling, submit every few layer applications to keep submissions short.
     fn pace(&self, gpu: &Gpu, rec: &mut Recorder, n_apps: &mut usize, t: u32) {
         *n_apps += 1;
-        if t > 1 && *n_apps % APPS_PER_SUBMIT == 0 {
+        if t > SHORT && *n_apps % APPS_PER_SUBMIT == 0 {
             gpu.flush(rec);
         }
     }
@@ -712,20 +712,20 @@ impl Model {
         self.conv_hist(gpu, &mut rec, &a.proj, &st.hkv, 2048, ATTN_IN_ROWS, KV_OFF, t, pos0);
         let scale = (1.0f32 / 128f32.sqrt()).to_bits();
         let mut splits = 0;
-        if t == 1 {
+        if t <= SHORT {
             // spread the key range over workgroups of at least 256 keys
             let start = if lw.window > 0 { (pos0 + 1).saturating_sub(lw.window) } else { 0 } / 128 * 128;
-            let span = pos0 + 1 - start;
+            let span = pos0 + t - start;
             splits = span.div_ceil(256).min(MAX_SPLITS);
             let split_len = span.div_ceil(splits).next_multiple_of(128);
-            let tau = if lw.full { 1.0 + c.log_scaling_alpha * ((pos0 + 1) as f64 / c.log_scaling_n_floor).max(1.0).ln() } else { 1.0 };
+            let alpha = if lw.full { c.log_scaling_alpha } else { 0.0 };
             let f = |x: f64| (x as f32).to_bits();
             gpu.dispatch(
                 &mut rec,
                 K::Attention1,
-                &[pos0, st.cap, lw.window, lw.rel_extent, start, splits, split_len, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(tau)],
+                &[pos0, st.cap, lw.window, lw.rel_extent, start, splits, split_len, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(alpha), f(c.log_scaling_n_floor), t, ATTN_IN_ROWS],
                 &[a.proj.all(), lw.clip_scales.all(), st.k.all(), st.v.all(), lw.rel_profile.all(), a.part.all()],
-                grid(nh * splits),
+                grid(t * nh * splits),
             );
         } else {
             let part = |buf, offset, size| Slice { buf, offset, size };
@@ -741,7 +741,7 @@ impl Model {
                 grid(nh * qblocks),
             );
         }
-        let att = if t == 1 { &a.part } else { &a.ao };
+        let att = if t <= SHORT { &a.part } else { &a.ao };
         let slices = if lw.wo.lora.is_some() { 4 } else { 0 };
         gpu.dispatch(
             &mut rec,
@@ -781,7 +781,7 @@ impl Model {
     }
 
     /// Route `x`, run the selected experts and add the result to the residual, giving `cur`. A
-    /// single token runs its experts directly; a chunk is grouped by expert on the GPU, which
+    /// short chunk runs its experts directly; a longer one is grouped by expert on the GPU, which
     /// also sizes the dispatches.
     #[allow(clippy::too_many_arguments)]
     fn moe(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, st: &AppState, x: Slice, t: u32, pos0: u32) {
@@ -799,7 +799,7 @@ impl Model {
             grid(t * 17),
         );
         gpu.dispatch(rec, K::TopK, &[t, topk, f(c.route_scale)], &[a.rlog.all(), lw.router_bias.all(), a.route.all()], grid(t));
-        let batched = t > 1;
+        let batched = t > SHORT;
         if batched {
             gpu.dispatch(rec, K::MoeGroup, &[na, BATCH, EXPERT_BLOCKS], &[a.route.all(), a.sorted.all(), a.jobs.all(), a.args.all()], grid(1));
         }

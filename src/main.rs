@@ -155,6 +155,9 @@ enum Cmd {
         /// Tokens to decode after each prompt.
         #[arg(long = "gen", default_value_t = 64)]
         n_gen: usize,
+        /// Also time forward passes of this many tokens after each prompt.
+        #[arg(long, value_delimiter = ',')]
+        batch: Vec<usize>,
     },
 }
 
@@ -383,10 +386,10 @@ fn run(cli: Cli) -> Result<()> {
             let engine = engine::spawn(l.gpu, l.model, l.tp);
             cli_chat::repl(engine, tp, &reasoning_effort, temperature, max_tokens)
         }
-        Cmd::Bench { m, prompt, n_gen } => {
+        Cmd::Bench { m, prompt, n_gen, batch } => {
             ensure_model(&m, false)?;
             let mut l = load_model(&m)?;
-            cli_chat::bench(&mut l, &prompt, n_gen)
+            cli_chat::bench(&mut l, &prompt, n_gen, &batch)
         }
         Cmd::Devices => {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();

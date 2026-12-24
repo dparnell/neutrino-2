@@ -139,6 +139,11 @@ fn kernels() -> Vec<(K, String)> {
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 
+/// Rows of a chunk that still runs on the kernels made for single tokens.
+pub const SHORT: u32 = 12;
+/// Inputs kept per short convolution: a short chunk and the 3 rows before it fit.
+pub const HIST: u32 = 16;
+
 /// Words of parameters per dispatch (64 bytes).
 pub const PARAM_WORDS: usize = 16;
 const MAX_DISPATCHES: usize = 16384;
@@ -281,7 +286,7 @@ impl Gpu {
                 let label = format!("{k:?}");
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(&label),
-                    source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}").into()),
+                    source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\nconst SHORT: u32 = {SHORT}u;\nconst HIST: u32 = {HIST}u;\n{src}").into()),
                 });
                 let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(&label),

@@ -1,10 +1,11 @@
-// Attention of a single query token; one workgroup per (head, range of keys), so that a head's
-// keys are spread over the GPU. Partial softmax sums are merged by gate_rot.
+// Attention of a few query tokens; one workgroup per (token, head, range of keys), so that a
+// head's keys are spread over the GPU. Partial softmax sums are merged by gate_rot.
 //   logit(k) = (q . k) * scale + rs . proj[:, dist]  (second term for dist < rel_extent)
 // The query and relative states are scaled per dimension and L2-clipped here (see scaled_clip).
-// proj: this token's projections [q 3072 | gate 3072 | rel 384 | ..]; scales: [q 3072 | rel 384]
-struct Params { pos: u32, cap: u32, window: u32, rel_extent: u32, start: u32, splits: u32, split_len: u32,
-                scale: f32, q_thr: f32, rel_thr: f32, tau: f32 }
+//   tau = 1 + alpha * log(max((pos + 1) / n_floor, 1))
+// proj: [t] rows of projections [q 3072 | gate 3072 | rel 384 | ..]; scales: [q 3072 | rel 384]
+struct Params { pos0: u32, cap: u32, window: u32, rel_extent: u32, start: u32, splits: u32, split_len: u32,
+                scale: f32, q_thr: f32, rel_thr: f32, alpha: f32, n_floor: f32, t: u32, stride: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> proj: array<f32>;
 @group(0) @binding(2) var<storage, read> scales: array<f32>;
@@ -24,28 +25,34 @@ fn dot8(k: vec4<u32>, d: u32) -> f32 {
 }
 
 @compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let h = wid.x / p.splits;
-    let split = wid.x % p.splits;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {
+    let id = linear_wg(wid, nwg);
+    let row = id / (p.splits * 24u);
+    if (row >= p.t) { return; }
+    let pos = p.pos0 + row;
+    let pb = row * p.stride;
+    let h = id / p.splits % 24u;
+    let split = id % p.splits;
     let kvh = h / 3u;
     // scale and clip the query (x) and the relative states (y)
     let qi = h * 128u + lid;
-    let a = proj[qi] * scales[qi];
+    let a = proj[pb + qi] * scales[qi];
     var r = 0.0;
-    if (lid < 16u) { r = proj[6144u + h * 16u + lid] * scales[3072u + h * 16u + lid]; }
+    if (lid < 16u) { r = proj[pb + 6144u + h * 16u + lid] * scales[3072u + h * 16u + lid]; }
     red[lid] = vec2<f32>(a * a, r * r);
     workgroupBarrier();
     for (var k = 64u; k > 0u; k >>= 1u) {
         if (lid < k) { red[lid] += red[lid + k]; }
         workgroupBarrier();
     }
-    let f = min(vec2<f32>(p.q_thr, p.rel_thr) / (sqrt(red[0]) + 1e-6), vec2<f32>(1.0)) * p.tau;
+    let f = min(vec2<f32>(p.q_thr, p.rel_thr) / (sqrt(red[0]) + 1e-6), vec2<f32>(1.0)) * (1.0 + p.alpha * log(max(f32(pos + 1u) / p.n_floor, 1.0)));
     qs[lid] = a * f.x * p.scale;
     if (lid < 16u) { rs[lid] = r * f.y; }
     workgroupBarrier();
 
     let k0 = p.start + split * p.split_len;
-    let k1 = min(p.pos + 1u, k0 + p.split_len);
+    let k1 = min(pos + 1u, k0 + p.split_len);
     let col = lid / 8u; // vec4 of packed value columns
     let sub_key = lid % 8u;
     var m = NEG_BIG;
@@ -55,7 +62,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     for (var kb = k0; kb < k1; kb += 128u) {
         let kp = kb + lid;
         var s = NEG_BIG;
-        if (kp < k1 && (p.window == 0u || p.pos - kp < p.window)) {
+        if (kp < k1 && (p.window == 0u || pos - kp < p.window)) {
             let b = (kvh * p.cap + kp % p.cap) * 16u;
             s = 0.0;
             for (var c = 0u; c < 16u; c += 4u) {
@@ -65,7 +72,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 let k3 = kc[b + c + 3u];
                 s += dot8(k0, 8u * c + 0u) + dot8(k1, 8u * c + 8u) + dot8(k2, 8u * c + 16u) + dot8(k3, 8u * c + 24u);
             }
-            let dist = p.pos - kp;
+            let dist = pos - kp;
             if (dist < p.rel_extent) {
                 for (var e = 0u; e < 16u; e++) { s += rs[e] * profile[e * p.rel_extent + dist]; }
             }
@@ -96,7 +103,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     av[2u * lid + 1u] = acc1;
     sc[lid] = l;
     workgroupBarrier();
-    let o = wid.x * 130u;
+    let o = id * 130u;
     if (lid == 0u) {
         part[o] = m;
         part[o + 1u] = sc[0] + sc[1] + sc[2] + sc[3] + sc[4] + sc[5] + sc[6] + sc[7];
