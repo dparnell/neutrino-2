@@ -282,3 +282,73 @@ impl ResponseParser {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The checkpoint's files are not part of the repository; without them these tests do nothing.
+    fn load() -> Option<TextProcessor> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/Neutrino-2");
+        dir.join("tokenizer.json").exists().then(|| TextProcessor::load(&dir).unwrap())
+    }
+
+    const IDENTITY: &str = "<|message_system|><|content_text|>You are Neutrino-2, an AI assistant by Fermion Research.<|end_message|>";
+    const EFFORT: &str = "<|message_system|><|content_text|>Thinking effort level: ";
+
+    #[test]
+    fn chat_template_plain() {
+        let Some(tp) = load() else { return };
+        let msgs = json!([{"role": "user", "content": "Hi <b> & 'é'"}]);
+        let user = "<|message_user|><|content_text|>Hi <b> & 'é'<|end_message|>";
+        assert_eq!(tp.render(&msgs, None, None, None).unwrap(), format!("{IDENTITY}{EFFORT}0.45<|end_message|>{user}"));
+        assert_eq!(tp.render(&msgs, None, Some(&json!("High")), None).unwrap(), format!("{IDENTITY}{EFFORT}0.8<|end_message|>{user}"));
+        let off = format!("{IDENTITY}{EFFORT}0<|end_message|>{user}<|message_model|><|content_text|>");
+        assert_eq!(tp.render(&msgs, None, Some(&json!("none")), None).unwrap(), off);
+        assert_eq!(tp.render(&msgs, None, None, Some(false)).unwrap(), off);
+        assert!(tp.render(&msgs, None, Some(&json!("huge")), None).is_err());
+        assert!(tp.render(&msgs, None, Some(&json!(1.5)), None).is_err());
+    }
+
+    #[test]
+    fn chat_template_tools() {
+        let Some(tp) = load() else { return };
+        let tools = json!([{"type": "function", "function": {"name": "f", "description": "é <x>", "parameters": {"type": "object", "properties": {"b": {}, "a": {}}}}}]);
+        let msgs = json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "reasoning_content": "hm", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": {"z": [1, 2.0, true], "a": "x"}}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "42"},
+        ]);
+        let want = [
+            r#"<|message_system|>tool_declare<|content_xml|>[{"description":"é <x>","name":"f","parameters":{"properties":{"a":{},"b":{}},"type":"object"},"type":"function"}]<|end_message|>"#,
+            IDENTITY,
+            EFFORT,
+            "0.45<|end_message|><|message_user|><|content_text|>q<|end_message|>",
+            "<|message_model|><|content_thinking|>hm<|end_message|>",
+            r#"<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{"a":"x","z":[1,2.0,true]}}<|end_message|>"#,
+            "<|content_model_end_sampling|>",
+            "<|message_tool|>f<|content_text|>42<|end_message|>",
+        ];
+        assert_eq!(tp.render(&msgs, Some(&tools), None, None).unwrap(), want.concat());
+    }
+
+    #[test]
+    fn special_tokens_and_response_parser() {
+        let Some(tp) = load() else { return };
+        let ids = tp.encode("<|message_model|><|content_thinking|>a 🦀<|end_message|><|message_model|><|content_text|>né 🎄!<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"x\":1}}<|end_message|><|content_model_end_sampling|>").unwrap();
+        assert_eq!(ids[..2], [tok::MESSAGE_MODEL, tok::CONTENT_THINKING]);
+        assert_eq!(*ids.last().unwrap(), tok::END_SAMPLING);
+        let mut parser = ResponseParser::new();
+        let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
+        for e in ids.iter().flat_map(|&t| parser.push(&tp, t)) {
+            match e {
+                ParseEvent::Reasoning(s) => think += &s,
+                ParseEvent::Content(s) => text += &s,
+                ParseEvent::ToolCall(n, a) => calls.push((n, a)),
+            }
+        }
+        assert_eq!((think.as_str(), text.as_str()), ("a 🦀", "né 🎄!"));
+        assert_eq!(calls, [("f".to_string(), r#"{"x":1}"#.to_string())]);
+    }
+}

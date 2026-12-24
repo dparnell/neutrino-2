@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "neutrino", "runtimeExecutable": "target/release/neutrino.exe", "runtimeArgs": ["serve", "--port", "8093"], "port": 8093 }
+  ]
+}

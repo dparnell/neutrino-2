@@ -620,20 +620,6 @@ impl Drop for LogWriter {
     }
 }
 
-/// (used, total) VRAM bytes of the adapter, when NVML or sysfs can tell.
-pub fn vram_info(adapter: &wgpu::AdapterInfo) -> Option<(u64, u64)> {
-    let (mut p, _) = find_probe(&adapter.name)?;
-    p.read().1
-}
-
-pub fn vram_total(adapter: &wgpu::AdapterInfo) -> Option<u64> {
-    vram_info(adapter).map(|x| x.1)
-}
-
-pub fn vram_used(adapter: &wgpu::AdapterInfo) -> Option<u64> {
-    vram_info(adapter).map(|x| x.0)
-}
-
 fn state_str(s: &ReqState) -> (String, String) {
     match s {
         ReqState::Queued => ("queued".into(), String::new()),

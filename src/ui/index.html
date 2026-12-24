@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Inkling Chat</title>
+<title>Neutrino Chat</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
 :root {
@@ -59,7 +59,6 @@ button { cursor: pointer; }
 .msg.user .body { background: var(--user); padding: 10px 14px; border-radius: 12px; display: inline-block; max-width: 100%; white-space: pre-wrap; word-wrap: break-word; }
 .msg.user { text-align: right; }
 .msg.user .who { justify-content: flex-end; }
-.msg.user .imgs { justify-content: flex-end; }
 .body p { margin: 0 0 10px; }
 .body p:last-child { margin-bottom: 0; }
 .body pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; font-size: 13px; position: relative; }
@@ -77,22 +76,15 @@ details.think .tbody { white-space: pre-wrap; margin-top: 6px; max-height: 360px
 .stats { font-size: 12px; color: var(--muted); margin-top: 6px; display: flex; gap: 10px; flex-wrap: wrap; }
 .stats button { border: 0; background: none; color: var(--muted); padding: 0; }
 .stats button:hover { color: var(--ink); }
-.imgs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-.imgs img { max-height: 140px; max-width: 220px; border-radius: 8px; border: 1px solid var(--line); }
 .err { color: var(--danger); }
 .cursor::after { content: "\25AE"; animation: blink 1s steps(1) infinite; margin-left: 2px; color: var(--muted); }
 @keyframes blink { 50% { opacity: 0; } }
 #composer { border-top: 1px solid var(--line); background: var(--panel); padding: 12px 16px; }
 #composer .wrap { display: flex; flex-direction: column; gap: 8px; }
-#pending { display: flex; gap: 6px; flex-wrap: wrap; }
-#pending .p { position: relative; }
-#pending img { height: 64px; border-radius: 6px; border: 1px solid var(--line); }
-#pending .p button { position: absolute; top: -6px; right: -6px; border-radius: 50%; width: 20px; height: 20px; border: 1px solid var(--line); background: var(--panel); font-size: 12px; line-height: 16px; padding: 0; }
 .row { display: flex; gap: 8px; align-items: flex-end; }
 #input { flex: 1; resize: none; min-height: 44px; max-height: 240px; border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; background: var(--bg); outline: none; }
 #input:focus { border-color: var(--accent); }
 #send { min-width: 76px; height: 44px; border-radius: 12px; }
-#attach { height: 44px; width: 44px; border-radius: 12px; font-size: 20px; }
 .hint { font-size: 12px; color: var(--muted); }
 #settings { position: fixed; top: 0; right: 0; bottom: 0; width: 340px; max-width: 100%; background: var(--panel); border-left: 1px solid var(--line); padding: 16px; overflow: auto; transform: translateX(100%); transition: transform 0.18s; z-index: 10; }
 #settings.open { transform: none; }
@@ -106,7 +98,6 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
 dialog h3 { margin: 0 0 6px; }
 dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); margin: 10px 0 14px; }
 .dlgbtns { display: flex; justify-content: flex-end; gap: 8px; }
-#drop { position: fixed; inset: 0; background: color-mix(in srgb, var(--accent) 18%, transparent); border: 3px dashed var(--accent); display: none; align-items: center; justify-content: center; font-size: 22px; z-index: 20; pointer-events: none; }
 .empty { text-align: center; color: var(--muted); margin-top: 18vh; }
 .empty h2 { color: var(--ink); font-weight: 600; margin-bottom: 6px; }
 @media (max-width: 760px) {
@@ -118,11 +109,12 @@ dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; p
 </head>
 <body>
 <aside id="side">
-  <header><b>Inkling</b><button class="btn" id="new" title="New chat">+ New</button></header>
+  <header><b>Neutrino-2</b><button class="btn" id="new" title="New chat">+ New</button></header>
   <div id="convs"></div>
   <footer>
     <div id="modelinfo">connecting…</div>
     <a href="/dashboard" target="_blank">Performance dashboard ↗</a>
+    <div class="hint">Powered by Neutrino, Fermion Research</div>
   </footer>
 </aside>
 <main id="main">
@@ -134,8 +126,8 @@ dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; p
       <option value="none">Thinking: off</option>
       <option value="minimal">Thinking: minimal</option>
       <option value="low">Thinking: low</option>
-      <option value="medium">Thinking: medium</option>
-      <option value="high" selected>Thinking: high</option>
+      <option value="medium" selected>Thinking: medium</option>
+      <option value="high">Thinking: high</option>
       <option value="xhigh">Thinking: max</option>
     </select>
     <button class="btn" id="gear" title="Settings">⚙</button>
@@ -143,13 +135,10 @@ dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; p
   <div id="log"><div class="wrap" id="msgs"></div></div>
   <div id="composer">
     <div class="wrap">
-      <div id="pending"></div>
       <div class="row">
-        <button class="btn" id="attach" title="Attach images">+</button>
-        <textarea id="input" rows="1" placeholder="Message Inkling (Enter to send, Shift+Enter for a new line)"></textarea>
+        <textarea id="input" rows="1" placeholder="Message Neutrino (Enter to send, Shift+Enter for a new line)"></textarea>
         <button class="btn primary" id="send">Send</button>
       </div>
-      <div class="hint" id="hint">Paste or drop images to attach them.</div>
     </div>
   </div>
 </main>
@@ -159,7 +148,7 @@ dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; p
   <textarea id="sys" placeholder="Optional instructions for the assistant"></textarea>
   <label for="temp">Temperature</label><input id="temp" type="number" step="0.05" min="0" max="2" value="1">
   <label for="topp">Top p</label><input id="topp" type="number" step="0.01" min="0" max="1" value="1">
-  <label for="maxtok">Max tokens</label><input id="maxtok" type="number" step="64" min="1" value="8192">
+  <label for="maxtok">Max tokens</label><input id="maxtok" type="number" step="64" min="1" value="16384">
   <label for="showthink">Reasoning display</label>
   <select id="showthink"><option value="collapsed">Collapsed</option><option value="open">Expanded</option><option value="hide">Hidden</option></select>
   <label for="tools">Tools (OpenAI JSON array, optional)</label>
@@ -178,15 +167,13 @@ dialog input { width: 100%; border: 1px solid var(--line); border-radius: 8px; p
     <div class="dlgbtns"><button class="btn" type="button" id="keycancel">Cancel</button><button class="btn primary" value="ok">Save</button></div>
   </form>
 </dialog>
-<input type="file" id="file" accept="image/*" multiple hidden>
-<div id="drop">Drop images to attach</div>
 <script>
 const $ = (id) => document.getElementById(id);
 const store = {
-  get(k, d) { try { const v = localStorage.getItem("inkling." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem("inkling." + k, JSON.stringify(v)); } catch {} },
+  get(k, d) { try { const v = localStorage.getItem("neutrino." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("neutrino." + k, JSON.stringify(v)); } catch {} },
 };
-let model = "inkling-2-mini", vision = false, maxCtx = 0;
+let model = "neutrino-2", maxCtx = 0;
 
 // ---------- context meter: tokens the conversation occupies (prompt + reply) vs the window
 // context sizes are powers of two (32768 reads as "32K"); usage counts are shown in thousands
@@ -211,7 +198,7 @@ function showCtx(used, live) {
     : "Context used";
 }
 let convs = store.get("convs", []);
-let cur = null, pending = [], busy = null;
+let cur = null, busy = null;
 
 // ---------- settings
 const fields = ["sys", "temp", "topp", "maxtok", "showthink", "tools", "theme", "effort"];
@@ -226,7 +213,7 @@ $("close").onclick = () => $("settings").classList.remove("open");
 $("menu").onclick = () => $("side").classList.toggle("open");
 
 // ---------- API key: sent as a bearer token; asked for when the server answers 401
-const KEY = "inkling.apikey";
+const KEY = "neutrino.apikey";
 const getKey = () => { try { return localStorage.getItem(KEY) || ""; } catch { return ""; } };
 const setKey = (k) => { try { k ? localStorage.setItem(KEY, k) : localStorage.removeItem(KEY); } catch {} $("apikey").value = k; };
 $("apikey").value = getKey();
@@ -269,11 +256,9 @@ async function loadModels() {
   try {
     const r = await apiFetch("/v1/models");
     if (r.status === 401) { $("modelinfo").textContent = "API key required (set it in ⚙ settings)"; return; }
-    const m = (await r.json()).data[0]; model = m.id; vision = m.modalities.input.includes("image");
-    $("modelinfo").textContent = `${m.id} · ${m.max_model_len.toLocaleString()} ctx${vision ? " · vision" : ""}`;
+    const m = (await r.json()).data[0]; model = m.id;
+    $("modelinfo").textContent = `${m.id} · ${m.max_model_len.toLocaleString()} ctx`;
     maxCtx = m.max_model_len; if (!busy) showCtx(!cur || !cur.messages.length ? 0 : cur.ctxUsed ?? null);
-    $("attach").style.display = vision ? "" : "none";
-    $("hint").textContent = vision ? "Paste or drop images to attach them." : "This server was started without the vision tower.";
   } catch { $("modelinfo").textContent = "server unreachable"; }
 }
 loadModels();
@@ -330,9 +315,8 @@ function renderList() {
 }
 function msgEl(m, i) {
   const d = document.createElement("div"); d.className = "msg " + m.role;
-  const who = m.role === "user" ? "You" : "Inkling";
+  const who = m.role === "user" ? "You" : "Neutrino";
   d.innerHTML = `<div class="who">${who}</div>`;
-  if (m.images && m.images.length) { const g = document.createElement("div"); g.className = "imgs"; for (const u of m.images) { const im = document.createElement("img"); im.src = u; g.appendChild(im); } d.appendChild(g); }
   if (m.role === "assistant" && m.reasoning && $("showthink").value !== "hide") {
     // Scroll position and open state live in `thinkState` so they survive re-renders; while
     // streaming, updateLast() moves the live <details> into the rebuilt message instead.
@@ -369,7 +353,7 @@ function msgEl(m, i) {
   }
   if (m.role === "user" && i === cur.messages.length - 2 && !busy) {
     const s = document.createElement("div"); s.className = "stats"; s.style.justifyContent = "flex-end";
-    const ed = document.createElement("button"); ed.textContent = "Edit"; ed.onclick = () => { $("input").value = m.content; pending = (m.images || []).slice(); cur.messages.splice(i); saveConvs(); render(); drawPending(); $("input").focus(); };
+    const ed = document.createElement("button"); ed.textContent = "Edit"; ed.onclick = () => { $("input").value = m.content; cur.messages.splice(i); saveConvs(); render(); $("input").focus(); };
     s.appendChild(ed); d.appendChild(s);
   }
   return d;
@@ -380,7 +364,7 @@ function render() {
   // unknown (null) for conversations whose last reply predates the meter
   if (!busy) showCtx(!cur || !cur.messages.length ? 0 : cur.ctxUsed ?? null);
   if (!cur || !cur.messages.length) {
-    el.innerHTML = `<div class="empty"><h2>Inkling-2-Mini</h2><div>A looped mixture-of-experts model running locally on your GPU through wgpu.</div></div>`;
+    el.innerHTML = `<div class="empty"><h2>Neutrino-2</h2><div>A looped mixture-of-experts model running locally on your GPU through wgpu.</div><div class="hint">Powered by Neutrino, Fermion Research</div></div>`;
     return;
   }
   cur.messages.forEach((m, i) => { const n = msgEl(m, i); el.appendChild(n); if (n._think) applyThinkScroll(n._think); });
@@ -433,27 +417,6 @@ function applyThinkScroll(th) {
   th.setTo = tb.scrollTop;
 }
 
-// ---------- images
-function addFiles(files) {
-  if (!vision) return;
-  for (const f of files) {
-    if (!f.type.startsWith("image/")) continue;
-    const r = new FileReader(); r.onload = () => { pending.push(r.result); drawPending(); }; r.readAsDataURL(f);
-  }
-}
-function drawPending() {
-  const el = $("pending"); el.innerHTML = "";
-  pending.forEach((u, i) => { const d = document.createElement("div"); d.className = "p"; d.innerHTML = `<img src="${u}"><button title="Remove">✕</button>`; d.querySelector("button").onclick = () => { pending.splice(i, 1); drawPending(); }; el.appendChild(d); });
-}
-$("attach").onclick = () => $("file").click();
-$("file").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
-$("input").addEventListener("paste", (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addFiles(fs); } });
-let dragN = 0;
-window.addEventListener("dragenter", (e) => { if (vision && e.dataTransfer?.types?.includes("Files")) { dragN++; $("drop").style.display = "flex"; } });
-window.addEventListener("dragleave", () => { if (--dragN <= 0) { dragN = 0; $("drop").style.display = "none"; } });
-window.addEventListener("dragover", (e) => e.preventDefault());
-window.addEventListener("drop", (e) => { e.preventDefault(); dragN = 0; $("drop").style.display = "none"; addFiles(e.dataTransfer.files); });
-
 // ---------- sending
 const input = $("input");
 input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 240) + "px"; });
@@ -468,8 +431,7 @@ function apiMessages() {
   for (const m of cur.messages) {
     if (m.error && !m.content) continue;
     if (m.role === "user") {
-      if (m.images && m.images.length) out.push({ role: "user", content: [...m.images.map(u => ({ type: "image_url", image_url: { url: u } })), { type: "text", text: m.content }] });
-      else out.push({ role: "user", content: m.content });
+      out.push({ role: "user", content: m.content });
     } else {
       const a = { role: "assistant", content: m.content || "" };
       if (m.reasoning) a.reasoning_content = m.reasoning;
@@ -483,11 +445,11 @@ function apiMessages() {
 
 async function send() {
   const text = input.value.trim();
-  if (busy || (!text && !pending.length)) return;
+  if (busy || !text) return;
   if (!cur) newConv();
-  cur.messages.push({ role: "user", content: text, images: pending.slice() });
-  if (cur.messages.length === 1) { cur.title = (text || "Image").slice(0, 60); renderList(); }
-  input.value = ""; input.style.height = "auto"; pending = []; drawPending();
+  cur.messages.push({ role: "user", content: text });
+  if (cur.messages.length === 1) { cur.title = text.slice(0, 60); renderList(); }
+  input.value = ""; input.style.height = "auto";
   await complete();
 }
 async function regenerate() {
