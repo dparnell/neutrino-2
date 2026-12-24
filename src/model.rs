@@ -416,7 +416,7 @@ impl Model {
             let layer = if app < cfg.num_hidden_layers { app } else { lc.core_start + (app - cfg.num_hidden_layers) % n_loop };
             let full = !cfg.is_local(layer);
             let cap = if full { opts.ctx } else { (cfg.sliding_window_size + opts.chunk + opts.rewind_slack).min(opts.ctx) } as u32;
-            let kv_bytes = cfg.num_key_value_heads as u64 * cap as u64 * 128 * 2;
+            let kv_bytes = cfg.num_key_value_heads as u64 * cap as u64 * if gpu.kv8 { 128 + 4 } else { 128 * 2 };
             apps.push(AppState {
                 k: gpu.storage("kcache", kv_bytes),
                 v: gpu.storage("vcache", kv_bytes),

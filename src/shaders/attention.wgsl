@@ -3,7 +3,7 @@
 //   logit(q, k) = (q . k) * scale + bias(q, dist) ;  bias = rs[q, h, :] . proj[:, dist] for dist < rel_extent
 //   softmax over keys plus one sink logit (zero value) per (token, head).
 // q:     [t][nh][128] f32 (row stride q_stride)
-// cache: [nkv][cap][64] packed f16 (slot = pos % cap)
+// cache: [nkv][cap][64] packed f16 (slot = pos % cap), or bytes with scales (see kv_store)
 // rs:    [t][nh][16] f32 (row stride rs_stride) ; proj: [16][rel_extent] f32 ; sinks: [t][nh] (row stride s_stride)
 // out:   [t][nh][128]
 struct Params { t: u32, nh: u32, nkv: u32, pos0: u32, cap: u32, window: u32, rel_extent: u32, scale: f32,
@@ -79,9 +79,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             var kv = 0u;
             var vv = 0u;
             if (pos < k_stop) {
-                let base = (kvh * p.cap + pos % p.cap) * 64u + c;
-                kv = kc[base];
-                vv = vc[base];
+                let slot = kvh * p.cap + pos % p.cap;
+                if (KV8) {
+                    let b = slot * 32u + c / 2u;
+                    let s = p.nkv * p.cap * 32u + slot;
+                    let k = unpack4x8snorm(kc[b]) * bitcast<f32>(kc[s]);
+                    let v = unpack4x8snorm(vc[b]) * bitcast<f32>(vc[s]);
+                    kv = pack2x16float(select(k.xy, k.zw, c % 2u == 1u));
+                    vv = pack2x16float(select(v.xy, v.zw, c % 2u == 1u));
+                } else {
+                    kv = kc[slot * 64u + c];
+                    vv = vc[slot * 64u + c];
+                }
             }
             ks[i] = kv;
             vs[i] = vv;

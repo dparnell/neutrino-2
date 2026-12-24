@@ -18,10 +18,18 @@ var<workgroup> rs: array<f32, 16>;
 var<workgroup> red: array<vec2<f32>, 128>;
 var<workgroup> av: array<vec4<f32>, 256>;
 var<workgroup> sc: array<f32, 128>;
+var<workgroup> vscale: array<f32, 128>;
 
 fn dot8(k: vec4<u32>, d: u32) -> f32 {
     return dot(vec4<f32>(unpack2x16float(k.x), unpack2x16float(k.y)), vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]))
          + dot(vec4<f32>(unpack2x16float(k.z), unpack2x16float(k.w)), vec4<f32>(qs[d + 4u], qs[d + 5u], qs[d + 6u], qs[d + 7u]));
+}
+
+fn dot16(k: vec4<u32>, d: u32) -> f32 {
+    return dot(unpack4x8snorm(k.x), vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]))
+         + dot(unpack4x8snorm(k.y), vec4<f32>(qs[d + 4u], qs[d + 5u], qs[d + 6u], qs[d + 7u]))
+         + dot(unpack4x8snorm(k.z), vec4<f32>(qs[d + 8u], qs[d + 9u], qs[d + 10u], qs[d + 11u]))
+         + dot(unpack4x8snorm(k.w), vec4<f32>(qs[d + 12u], qs[d + 13u], qs[d + 14u], qs[d + 15u]));
 }
 
 @compute @workgroup_size(128)
@@ -69,14 +77,29 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let kp = kb + lid;
         var s = NEG_BIG;
         if (kp < k1 && (p.window == 0u || pos - kp < p.window)) {
-            let b = (kvh * p.cap + kp % p.cap) * 16u;
+            let slot = kvh * p.cap + kp % p.cap;
             s = 0.0;
-            for (var c = 0u; c < 16u; c += 4u) {
-                let k0 = kc[b + c + 0u];
-                let k1 = kc[b + c + 1u];
-                let k2 = kc[b + c + 2u];
-                let k3 = kc[b + c + 3u];
-                s += dot8(k0, 8u * c + 0u) + dot8(k1, 8u * c + 8u) + dot8(k2, 8u * c + 16u) + dot8(k3, 8u * c + 24u);
+            if (KV8) {
+                let b = slot * 8u;
+                for (var c = 0u; c < 8u; c += 4u) {
+                    let k0 = kc[b + c + 0u];
+                    let k1 = kc[b + c + 1u];
+                    let k2 = kc[b + c + 2u];
+                    let k3 = kc[b + c + 3u];
+                    s += dot16(k0, 16u * c) + dot16(k1, 16u * c + 16u) + dot16(k2, 16u * c + 32u) + dot16(k3, 16u * c + 48u);
+                }
+                let sb = p.cap * 64u + slot / 4u;
+                s *= bitcast<f32>(kc[sb][slot % 4u]);
+                vscale[lid] = bitcast<f32>(vc[sb][slot % 4u]);
+            } else {
+                let b = slot * 16u;
+                for (var c = 0u; c < 16u; c += 4u) {
+                    let k0 = kc[b + c + 0u];
+                    let k1 = kc[b + c + 1u];
+                    let k2 = kc[b + c + 2u];
+                    let k3 = kc[b + c + 3u];
+                    s += dot8(k0, 8u * c + 0u) + dot8(k1, 8u * c + 8u) + dot8(k2, 8u * c + 16u) + dot8(k3, 8u * c + 24u);
+                }
             }
             let dist = pos - kp;
             if (dist < p.rel_extent) {
@@ -97,9 +120,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             if (sj > -1.0e38) {
                 let e = exp(sj - top);
                 l += e;
-                let x = vc[(kvh * p.cap + (kb + j) % p.cap) * 16u + col];
-                acc0 += e * vec4<f32>(unpack2x16float(x.x), unpack2x16float(x.y));
-                acc1 += e * vec4<f32>(unpack2x16float(x.z), unpack2x16float(x.w));
+                let slot = kvh * p.cap + (kb + j) % p.cap;
+                if (KV8) {
+                    let x = vc[slot * 8u + col / 2u];
+                    let y = select(x.xy, x.zw, col % 2u == 1u);
+                    let es = e * vscale[j];
+                    acc0 += es * unpack4x8snorm(y.x);
+                    acc1 += es * unpack4x8snorm(y.y);
+                } else {
+                    let x = vc[slot * 16u + col];
+                    acc0 += e * vec4<f32>(unpack2x16float(x.x), unpack2x16float(x.y));
+                    acc1 += e * vec4<f32>(unpack2x16float(x.z), unpack2x16float(x.w));
+                }
             }
         }
         m = top;

@@ -53,7 +53,7 @@ pub struct TokenLogprob {
 }
 
 impl TokenLogprob {
-    fn new(logits: &[f32], id: u32, top: usize, offset: usize) -> Self {
+    pub fn new(logits: &[f32], id: u32, top: usize, offset: usize) -> Self {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let norm = max as f64 + logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln();
         let lp = |i: u32| (logits[i as usize] as f64 - norm) as f32;

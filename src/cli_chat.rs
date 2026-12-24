@@ -192,3 +192,27 @@ pub fn check_batches(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
     }
     Ok(())
 }
+
+/// Perplexity of `ids[start..]`, given the tokens before it.
+pub fn perplexity(l: &mut Loaded, ids: &[u32], start: usize) -> Result<()> {
+    let (tm, nv) = (l.model.tm, l.model.n_vocab);
+    l.model.reset(&l.gpu);
+    for (i, c) in ids[..start].chunks(tm).enumerate() {
+        l.model.forward(&mut l.gpu, c, i * tm, false)?;
+    }
+    let (mut nll, mut right, mut n) = (0.0f64, 0, 0);
+    // the last token is only predicted
+    let last = ids.len() - 1;
+    for (i, c) in ids[start..last].chunks(crate::gpu::SHORT as usize).enumerate() {
+        let pos = start + i * crate::gpu::SHORT as usize;
+        let out = l.model.run(&mut l.gpu, c, pos, crate::model::Want::All)?.unwrap();
+        for (j, row) in out.logits.chunks(nv).take(c.len()).enumerate() {
+            let next = ids[pos + j + 1];
+            nll -= engine::TokenLogprob::new(row, next, 0, 0).logprob as f64;
+            right += (sampler::argmax(row) == next) as usize;
+            n += 1;
+        }
+    }
+    println!("{n} tokens after {start}: perplexity {:.4}, top token right {:.2}%", (nll / n as f64).exp(), 100.0 * right as f64 / n as f64);
+    Ok(())
+}

@@ -176,6 +176,7 @@ pub struct Gpu {
     /// Submit after this many dispatches: integrated and software GPUs would otherwise exceed the
     /// time an OS watchdog allows one submission.
     max_ops: usize,
+    pub kv8: bool,
 }
 
 /// Workgroup counts of a dispatch: given, or read from a buffer the GPU wrote.
@@ -225,7 +226,8 @@ impl Gpu {
     }
 
     /// `profile` times every dispatch with timestamp queries (slow; see `take_profile`).
-    pub fn new(adapter_index: Option<usize>, profile: bool) -> Result<Self> {
+    /// `kv8`: keep keys and values in 8 bits instead of 16.
+    pub fn new(adapter_index: Option<usize>, profile: bool, kv8: bool) -> Result<Self> {
         // WGPU_BACKEND (vulkan, dx12, metal, gl) overrides wgpu's default backend choice.
         let candidates = [wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)];
 
@@ -301,7 +303,7 @@ impl Gpu {
                 let label = format!("{k:?}");
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(&label),
-                    source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\nconst SHORT: u32 = {SHORT}u;\nconst HIST: u32 = {HIST}u;\n{src}").into()),
+                    source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\nconst SHORT: u32 = {SHORT}u;\nconst HIST: u32 = {HIST}u;\nconst KV8: bool = {kv8};\n{src}").into()),
                 });
                 let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(&label),
@@ -329,6 +331,7 @@ impl Gpu {
             param_align,
             bind_cache: HashMap::new(),
             staged: AtomicU64::new(0),
+            kv8,
             max_ops: if discrete { usize::MAX } else { 8 },
             profile: profile.then(Default::default),
         })

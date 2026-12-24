@@ -27,6 +27,12 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Kv {
+    F16,
+    Int8,
+}
+
 #[derive(clap::Args, Clone)]
 struct ModelArgs {
     /// Directory with the weights file, tokenizer and chat template.
@@ -38,6 +44,9 @@ struct ModelArgs {
     /// Prefill chunk size (tokens per forward pass) [default: 512, or 64 on integrated GPUs]
     #[arg(long)]
     chunk: Option<usize>,
+    /// Precision of the KV cache: f16, or int8 to halve its size.
+    #[arg(long, value_enum, default_value_t = Kv::F16)]
+    kv: Kv,
     /// Do not use the speculative decoding head, even if it is installed.
     #[arg(long)]
     no_draft: bool,
@@ -124,6 +133,18 @@ enum Cmd {
         prefill: usize,
         /// Tokens to compare.
         #[arg(long, default_value_t = 96)]
+        n: usize,
+    },
+    /// Perplexity of a text, to compare settings such as `--kv`.
+    Perplexity {
+        #[command(flatten)]
+        m: ModelArgs,
+        file: PathBuf,
+        /// Tokens of the text that only serve as context.
+        #[arg(long, default_value_t = 1)]
+        skip: usize,
+        /// Tokens to evaluate.
+        #[arg(long, default_value_t = 1000)]
         n: usize,
     },
     /// List GPU adapters.
@@ -248,7 +269,7 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
     let w = Arc::new(weights::Weights::open(&m.model_dir)?);
     let cfg = w.config.clone();
     let tp = Arc::new(text::TextProcessor::load(&m.model_dir)?);
-    let gpu = gpu::Gpu::new(m.adapter, m.profile)?;
+    let gpu = gpu::Gpu::new(m.adapter, m.profile, m.kv == Kv::Int8)?;
     tracing::info!("GPU: {} ({:?})", gpu.info.name, gpu.info.backend);
     let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk.unwrap_or(if gpu.is_discrete() { 512 } else { 64 }), rewind_slack: 2048 };
     let mut model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;
@@ -466,6 +487,13 @@ fn run(cli: Cli) -> Result<()> {
             let ids = l.tp.encode(&std::fs::read_to_string(&prompt_file)?)?;
             anyhow::ensure!(ids.len() >= prefill + n, "the file has only {} tokens", ids.len());
             cli_chat::check_batches(&mut l, &ids[..prefill + n], prefill)
+        }
+        Cmd::Perplexity { m, file, skip, n } => {
+            let mut l = load_model(&m)?;
+            let mut ids = l.tp.encode(&std::fs::read_to_string(&file)?)?;
+            ids.truncate(skip + n + 1);
+            anyhow::ensure!(skip > 0 && ids.len() > skip + 1, "the file has only {} tokens", ids.len());
+            cli_chat::perplexity(&mut l, &ids, skip)
         }
         Cmd::Devices => {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
