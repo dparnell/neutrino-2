@@ -175,8 +175,11 @@ struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_
             "@group(0) @binding(7) var<storage, read> route: array<vec2<u32>>;\n"
         };
     }
+    // column partitions: more threads per row when each does little work
+    let parts = if batched { 4 } else { 8 };
+    let threads = 32 * parts;
     let m = if batched { BATCH } else { 1 };
-    writeln!(s, "const M: u32 = {m}u;\nvar<workgroup> red: array<f32, {}>;", 128 * m).unwrap();
+    writeln!(s, "const M: u32 = {m}u;\nvar<workgroup> red: array<f32, {}>;", threads * m).unwrap();
     if batched {
         s += "var<workgroup> rows: array<u32, 16>;\n";
     }
@@ -184,13 +187,13 @@ struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_
     if trellis {
         s += TRELLIS_FN;
     }
-    s += "
-@compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    write!(s, "
+@compute @workgroup_size({threads})
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{
     let wg = linear_wg(wid, nwg);
     lane = lid & 31u;
     let part = lid >> 5u;
-";
+").unwrap();
     // which rows to multiply: `rb`, `cnt`, and per batch slot the input / output row
     s += match (expert, batched) {
         (false, false) => "    let rb = wg; let x_row = 0u; let y_row = 0u;\n    if (rb >= p.blocks) { return; }\n",
@@ -204,7 +207,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             "    let rb = wg % p.blocks; let job = jobs[wg / p.blocks];\n    let e = job.x; let cnt = job.z;\n    if (lid < M) { rows[lid] = 0u; if (lid < cnt) { rows[lid] = sorted[job.y + lid]; } }\n    workgroupBarrier();\n"
         }
     };
-    s += "    let units = p.cols / 64u;\n    let u0 = part * units / 4u;\n    let u1 = (part + 1u) * units / 4u;\n";
+    writeln!(s, "    let units = p.cols / 64u;\n    let u0 = part * units / {parts}u;\n    let u1 = (part + 1u) * units / {parts}u;").unwrap();
     if fmt == Fmt::AttnIn {
         s += "    let role = select(select(0u, 1u, rb >= 204u), 2u, rb >= 236u) * (p.per_tok / 3u);\n";
         if !batched {
@@ -248,7 +251,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         } else {
             "            let xb = rows[m] * p.x_stride / 4u + u * 16u;\n"
         };
-        s += "            var a = 0.0;\n            for (var i = 0u; i < 16u; i++) { a += dot(w[i], x[xb + i]); }\n            red[m * 128u + lid] += a;\n        }\n";
+        let dots: Vec<String> = (0..16).map(|i| format!("dot(w[{i}], x[xb + {i}u])")).collect();
+        writeln!(s, "            red[m * 128u + lid] += {};\n        }}", dots.join(" + ")).unwrap();
     } else {
         for i in 0..16 {
             writeln!(s, "        acc += dot(w[{i}], x[xb + u * 16u + {i}u]);").unwrap();
@@ -263,14 +267,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         // low-rank correction: row . A[row, 8 * part ..] z, added to this thread's partial sum
         write!(
             s,
-            "    if (p.lora != 0u{}) {{\n{open}        var a = 0.0;\n        for (var j = 0u; j < 4u; j++) {{\n            let v = unpack2x16float(la[(rb * 32u + lane) * 16u + part * 4u + j]);\n            let zb = {yrow} * p.z_stride + p.z_off + part * 8u + j * 2u;\n            a += v.x * lz[zb] + v.y * lz[zb + 1u];\n        }}\n        red[{slot}lid] += a;\n{close}    }}\n",
-            if fmt == Fmt::AttnIn { " && rb < 96u" } else { "" }
+            "    if (p.lora != 0u{}) {{\n{open}        var a = 0.0;\n        for (var j = 0u; j < {lp}u; j++) {{\n            let v = unpack2x16float(la[(rb * 32u + lane) * 16u + part * {lp}u + j]);\n            let zb = {yrow} * p.z_stride + p.z_off + (part * {lp}u + j) * 2u;\n            a += v.x * lz[zb] + v.y * lz[zb + 1u];\n        }}\n        red[{slot}lid] += a;\n{close}    }}\n",
+            if fmt == Fmt::AttnIn { " && rb < 96u" } else { "" },
+            lp = 16 / parts
         )
         .unwrap();
     }
     write!(
         s,
-        "    workgroupBarrier();\n    if (part == 0u) {{\n{open}        let i = {slot}lane;\n        y[{yrow} * p.y_stride + p.y_off + rb * 32u + lane] = (red[i] + red[i + 32u] + red[i + 64u] + red[i + 96u]) * gain;\n{close}    }}\n}}\n"
+        "    workgroupBarrier();\n    if (part == 0u) {{\n{open}        let i = {slot}lane;\n        y[{yrow} * p.y_stride + p.y_off + rb * 32u + lane] = ({sum}) * gain;\n{close}    }}\n}}\n",
+        sum = (0..parts).map(|k| format!("red[i + {}u]", 32 * k)).collect::<Vec<_>>().join(" + ")
     )
     .unwrap();
     s

@@ -121,7 +121,8 @@ struct LayerW {
     o_dense: Buf,
     wo: QMatrix,
     attn_taps: Buf,
-    mlp_norm: Buf, // D norm weights, then the router bias
+    mlp_norm: Buf,
+    router_bias: Buf,
     router: Buf,
     gu: ExpertSide,
     dn: ExpertSide,
@@ -153,6 +154,7 @@ struct Acts {
     prev: Buf,   // [2][tm][D]: previous pass block (layer core_end - block input) and output
     ares: Buf,   // [3][tm][D] sources of q, k, v
     msg: Buf,    // [4][tm][D]
+    gate_z: Buf, // [t][4][64]
     gated: Buf,  // [4][tm][D]
     xr: Buf,     // [t][roles][D] normalised and rotated
     small: Buf,  // [t][SMALL]
@@ -165,6 +167,7 @@ struct Acts {
     resid: Buf,
     m: Buf,
     xmr: Buf,
+    rlog: Buf,
     route: Buf, // [t][k] (expert, weight)
     sorted: Buf,
     jobs: Buf,
@@ -330,7 +333,8 @@ impl Model {
                 o_dense: ld.stack("o_dense", &[b_of("o")], 3072)?,
                 wo: QMatrix { fmt: Fmt::Nf4, pay: ld.raw(&am("o", "pay"))?, scales: ld.raw(&am("o", "sc"))?, cols: 3072, rows: D as u32, lora: a_of("o")? },
                 attn_taps: gpu.storage_init("attn_taps", f32_bytes(&ld.taps(&format!("{p}post_attention_convolution.conv1d.weight"))?)),
-                mlp_norm: gpu.storage_init("mlp_norm", f32_bytes(&[&w.f32s(&format!("{p}post_attention_layernorm.weight"))?[..], &bias[l * ne..(l + 1) * ne]].concat())),
+                mlp_norm: gpu.storage_init("mlp_norm", f32_bytes(&w.f32s(&format!("{p}post_attention_layernorm.weight"))?)),
+                router_bias: gpu.storage_init("router_bias", f32_bytes(&bias[l * ne..(l + 1) * ne])),
                 router: ld.stack("router", &[Some(format!("{p}mlp.gate.weight"))], D)?,
                 gu: side("gu")?,
                 dn: side("dn")?,
@@ -400,6 +404,7 @@ impl Model {
             prev: f(2 * tm * D),
             ares: f(3 * tm * D),
             msg: f(4 * tm * D),
+            gate_z: f(tm * 256),
             gated: f(4 * tm * D),
             xr: f(tm * 3 * D),
             small: f(tm * SMALL as usize),
@@ -412,6 +417,7 @@ impl Model {
             resid: f(tm * D),
             m: f(tm * D),
             xmr: f(tm * D),
+            rlog: f(tm * ne),
             route: f(a * 2),
             sorted: f(a),
             jobs: f((a / BATCH as usize + ne) * 4),
@@ -556,7 +562,9 @@ impl Model {
         let (down, fg) = lw.gate_down.as_ref().zip(lw.gate_fg.as_ref()).context("loop layer without message gates")?;
         let a = &self.acts;
         let eps = (self.cfg.rms_norm_eps as f32).to_bits();
-        gpu.dispatch(rec, K::MsgGate, &[t, first, n, h_stride, (self.tm * D) as u32, eps], &[h.all(), a.msg.all(), down.all(), fg.all(), a.gated.all()], grid(t * n));
+        let so = (self.tm * D) as u32;
+        gpu.dispatch(rec, K::GateDown, &[t, first, n, h_stride, so, eps], &[h.all(), a.msg.all(), down.all(), a.gate_z.all()], grid(t * n * 16));
+        gpu.dispatch(rec, K::GateMix, &[t, first, n, h_stride, so], &[h.all(), a.msg.all(), fg.all(), a.gate_z.all(), a.gated.all()], grid(t * n * 18));
         Ok(())
     }
 
@@ -682,13 +690,15 @@ impl Model {
             (src, stride) = (&a.gated, so);
         }
         let roles = if lw.full || looped { 3 } else { 1 };
-        let q_rows = nh + if lw.proj.lora.is_some() { 32 } else { 0 };
+        // dense slices of 8 rows: sinks and low-rank input for q, conv taps for k and v
+        let dq = if lw.proj.lora.is_some() { 7 } else { 3 };
+        let dkv = if lw.full { 4 } else { 0 };
         gpu.dispatch(
             &mut rec,
             K::AttnIn,
-            &[t, roles, stride, eps, q_rows, if lw.full { 32 } else { 0 }],
+            &[t, roles, stride, eps, dq, dkv],
             &[src.all(), lw.in_norm.all(), lw.in_rot.sg.all(), lw.in_rot.q.all(), lw.in_dense.all(), a.xr.all(), a.small.all()],
-            grid(t * roles),
+            grid(t * (roles + dq + 2 * dkv)),
         );
         self.qmatmul(gpu, &mut rec, &lw.proj, &a.xr, &a.proj, t, 0, Some((&a.small, SMALL, nh)), Some(((lw.kv_bits == 5) as u32, roles)));
 
@@ -700,10 +710,10 @@ impl Model {
         let scale = (1.0f32 / 128f32.sqrt()).to_bits();
         let mut splits = 0;
         if t == 1 {
-            // spread the key range over workgroups of at least 128 keys
+            // spread the key range over workgroups of at least 256 keys
             let start = if lw.window > 0 { (pos0 + 1).saturating_sub(lw.window) } else { 0 } / 128 * 128;
             let span = pos0 + 1 - start;
-            splits = span.div_ceil(128).min(MAX_SPLITS);
+            splits = span.div_ceil(256).min(MAX_SPLITS);
             let split_len = span.div_ceil(splits).next_multiple_of(128);
             let tau = if lw.full { 1.0 + c.log_scaling_alpha * ((pos0 + 1) as f64 / c.log_scaling_n_floor).max(1.0).ln() } else { 1.0 };
             let f = |x: f64| (x as f32).to_bits();
@@ -729,12 +739,13 @@ impl Model {
             );
         }
         let att = if t == 1 { &a.part } else { &a.ao };
+        let slices = if lw.wo.lora.is_some() { 4 } else { 0 };
         gpu.dispatch(
             &mut rec,
             K::GateRot,
-            &[t, splits, ATTN_IN_ROWS, GATE_OFF, SMALL, if lw.wo.lora.is_some() { 32 } else { 0 }],
+            &[t, splits, ATTN_IN_ROWS, GATE_OFF, SMALL, slices],
             &[att.all(), a.proj.all(), lw.o_rot.sg.all(), lw.o_rot.q.all(), lw.o_dense.all(), a.small.all(), a.gor.all(), a.lora.all()],
-            grid(t),
+            grid(t * (1 + slices)),
         );
         self.qmatmul(gpu, &mut rec, &lw.wo, &a.gor, &a.o, t, 0, Some((&a.lora, 32, 0)), None);
         gpu.dispatch(
@@ -780,10 +791,11 @@ impl Model {
         gpu.dispatch(
             rec,
             K::MlpIn,
-            &[t, topk, f(c.route_scale), f(c.rms_norm_eps)],
-            &[x, lw.mlp_norm.all(), lw.gu.rot.sg.all(), lw.gu.rot.q.all(), lw.router.all(), a.xmr.all(), a.route.all()],
-            grid(t),
+            &[t, f(c.rms_norm_eps)],
+            &[x, lw.mlp_norm.all(), lw.gu.rot.sg.all(), lw.gu.rot.q.all(), lw.router.all(), a.xmr.all(), a.rlog.all()],
+            grid(t * 17),
         );
+        gpu.dispatch(rec, K::TopK, &[t, topk, f(c.route_scale)], &[a.rlog.all(), lw.router_bias.all(), a.route.all()], grid(t));
         let batched = t > 1;
         if batched {
             gpu.dispatch(rec, K::MoeGroup, &[na, BATCH, EXPERT_BLOCKS], &[a.route.all(), a.sorted.all(), a.jobs.all(), a.args.all()], grid(1));

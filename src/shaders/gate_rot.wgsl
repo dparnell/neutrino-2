@@ -1,10 +1,10 @@
-// Attention output of one token per workgroup: gate it, apply the low-rank input matrix of the
-// output projection and rotate for that projection.
+// Attention output: gate each token's row, then rotate it for the output projection (first workgroup
+// of a token) or apply that projection's low-rank input matrix (`slices` more, eight rows each).
 //   splits == 0: a = attention output [t][3072]
 //   splits > 0 (one token): a = split partials [head * splits + s][130] = (m, l, acc[128]), merged
 //     with the sink logit: M = max(sink, m_s); L = exp(sink - M) + sum l_s exp(m_s - M);
 //     out = sum acc_s exp(m_s - M) / L
-struct Params { t: u32, splits: u32, gate_stride: u32, gate_off: u32, small_stride: u32, rows: u32 }
+struct Params { t: u32, splits: u32, gate_stride: u32, gate_off: u32, small_stride: u32, slices: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> a: array<f32>;
 @group(0) @binding(2) var<storage, read> proj: array<f32>;
@@ -25,9 +25,12 @@ fn merged(i: u32) -> f32 {
     var acc = 0.0;
     for (var s = 0u; s < p.splits; s++) {
         let b = base + s * 130u;
-        let f = exp(a[b] - mx);
-        l += a[b + 1u] * f;
-        acc += a[b + 2u + i % 128u] * f;
+        let m = a[b];
+        let ls = a[b + 1u];
+        let x = a[b + 2u + i % 128u];
+        let f = exp(m - mx);
+        l += ls * f;
+        acc += x * f;
     }
     return acc / l;
 }
@@ -35,16 +38,23 @@ fn merged(i: u32) -> f32 {
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {
-    let t = linear_wg(wid, nwg);
-    if (t >= p.t) { return; }
+    let id = linear_wg(wid, nwg);
+    let per = 1u + p.slices;
+    if (id >= p.t * per) { return; }
+    let t = id / per;
+    let part = id % per;
     for (var i = lid; i < 3072u; i += 256u) {
         var o = 0.0;
         if (p.splits > 0u) { o = merged(i); } else { o = a[t * 3072u + i]; }
         v[i] = o * sigmoid(proj[t * p.gate_stride + p.gate_off + i]);
     }
     workgroupBarrier();
-    dense(lid, 0u, p.rows);
-    if (lid < p.rows) { lora[t * 32u + lid] = z[lid]; }
+    if (part > 0u) {
+        let row = (part - 1u) * ROWS;
+        dense(lid, row);
+        if (lid < ROWS) { lora[t * 32u + row + lid] = z[lid]; }
+        return;
+    }
     rotate_row(lid);
     for (var i = lid; i < 3072u; i += 256u) { y[t * 3072u + i] = v[i] * ROT_GAIN; }
 }

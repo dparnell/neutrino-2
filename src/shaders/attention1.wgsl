@@ -8,14 +8,20 @@ struct Params { pos: u32, cap: u32, window: u32, rel_extent: u32, start: u32, sp
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> proj: array<f32>;
 @group(0) @binding(2) var<storage, read> scales: array<f32>;
-@group(0) @binding(3) var<storage, read> kc: array<u32>;
-@group(0) @binding(4) var<storage, read> vc: array<u32>;
+@group(0) @binding(3) var<storage, read> kc: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read> vc: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> profile: array<f32>;
 @group(0) @binding(6) var<storage, read_write> part: array<f32>;
 var<workgroup> qs: array<f32, 128>;
 var<workgroup> rs: array<f32, 16>;
 var<workgroup> red: array<vec2<f32>, 128>;
+var<workgroup> av: array<vec4<f32>, 256>;
 var<workgroup> sc: array<f32, 128>;
+
+fn dot8(k: vec4<u32>, d: u32) -> f32 {
+    return dot(vec4<f32>(unpack2x16float(k.x), unpack2x16float(k.y)), vec4<f32>(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]))
+         + dot(vec4<f32>(unpack2x16float(k.z), unpack2x16float(k.w)), vec4<f32>(qs[d + 4u], qs[d + 5u], qs[d + 6u], qs[d + 7u]));
+}
 
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -40,18 +46,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
     let k0 = p.start + split * p.split_len;
     let k1 = min(p.pos + 1u, k0 + p.split_len);
-    let col = lid / 2u;
-    let half = lid % 2u;
+    let col = lid / 8u; // vec4 of packed value columns
+    let sub_key = lid % 8u;
     var m = NEG_BIG;
     var l = 0.0;
-    var acc = vec2<f32>(0.0);
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
     for (var kb = k0; kb < k1; kb += 128u) {
         let kp = kb + lid;
         var s = NEG_BIG;
         if (kp < k1 && (p.window == 0u || p.pos - kp < p.window)) {
-            let b = (kvh * p.cap + kp % p.cap) * 64u;
+            let b = (kvh * p.cap + kp % p.cap) * 16u;
             s = 0.0;
-            for (var c = 0u; c < 64u; c++) { s += dot(vec2<f32>(qs[2u * c], qs[2u * c + 1u]), unpack2x16float(kc[b + c])); }
+            for (var c = 0u; c < 16u; c += 4u) {
+                let k0 = kc[b + c + 0u];
+                let k1 = kc[b + c + 1u];
+                let k2 = kc[b + c + 2u];
+                let k3 = kc[b + c + 3u];
+                s += dot8(k0, 8u * c + 0u) + dot8(k1, 8u * c + 8u) + dot8(k2, 8u * c + 16u) + dot8(k3, 8u * c + 24u);
+            }
             let dist = p.pos - kp;
             if (dist < p.rel_extent) {
                 for (var e = 0u; e < 16u; e++) { s += rs[e] * profile[e * p.rel_extent + dist]; }
@@ -63,30 +76,35 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         for (var j = 0u; j < 128u; j++) { top = max(top, sc[j]); }
         let corr = exp(m - top);
         l *= corr;
-        acc *= corr;
-        // 64 value columns, two threads each: even and odd keys
-        for (var j = half; j < 128u; j += 2u) {
+        acc0 *= corr;
+        acc1 *= corr;
+        // 16 value columns, eight threads each: every eighth key
+        for (var j = sub_key; j < 128u; j += 8u) {
             let sj = sc[j];
             if (sj > -1.0e38) {
                 let e = exp(sj - top);
                 l += e;
-                acc += e * unpack2x16float(vc[(kvh * p.cap + (kb + j) % p.cap) * 64u + col]);
+                let x = vc[(kvh * p.cap + (kb + j) % p.cap) * 16u + col];
+                acc0 += e * vec4<f32>(unpack2x16float(x.x), unpack2x16float(x.y));
+                acc1 += e * vec4<f32>(unpack2x16float(x.z), unpack2x16float(x.w));
             }
         }
         m = top;
         workgroupBarrier();
     }
-    red[lid] = acc;
+    av[2u * lid] = acc0;
+    av[2u * lid + 1u] = acc1;
     sc[lid] = l;
     workgroupBarrier();
     let o = wid.x * 130u;
     if (lid == 0u) {
         part[o] = m;
-        part[o + 1u] = sc[0] + sc[1];
+        part[o + 1u] = sc[0] + sc[1] + sc[2] + sc[3] + sc[4] + sc[5] + sc[6] + sc[7];
     }
-    if (half == 0u) {
-        let s = red[lid] + red[lid + 1u];
-        part[o + 2u + col * 2u] = s.x;
-        part[o + 3u + col * 2u] = s.y;
+    // sum the eight partial rows of each column
+    if (lid < 32u) {
+        let b = lid / 2u * 16u + lid % 2u;
+        let s = av[b] + av[b + 2u] + av[b + 4u] + av[b + 6u] + av[b + 8u] + av[b + 10u] + av[b + 12u] + av[b + 14u];
+        for (var e = 0u; e < 4u; e++) { part[o + 2u + lid * 4u + e] = s[e]; }
     }
 }
