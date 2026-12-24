@@ -12,8 +12,9 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fmt {
     Nf4,
-    Nf5,
     Nf3,
+    /// A layer's q, gate, rel, k and v projections back to back: NF4, with k and v optionally NF5.
+    AttnIn,
     /// Trellis-coded output head, 2 bits per weight.
     Head,
     /// Trellis-coded experts, 1 to 2 bits per weight, chosen per expert.
@@ -22,6 +23,13 @@ pub enum Fmt {
 
 /// Input vectors per workgroup in the batched kernels.
 pub const BATCH: u32 = 16;
+/// Rows of the `AttnIn` matrices and where each one starts in the output row.
+pub const ATTN_IN_ROWS: u32 = 8576;
+pub const GATE_OFF: u32 = 3072;
+pub const REL_OFF: u32 = 6144;
+pub const KV_OFF: u32 = 6528;
+/// Width of the per-token row of small dense products (see `shaders/attn_in.wgsl`).
+pub const SMALL: u32 = 120;
 /// Row blocks of an expert matrix (gate+up and down both have 2304 rows).
 pub const EXPERT_BLOCKS: u32 = 72;
 
@@ -90,24 +98,26 @@ fn trellis(st: u32) -> vec4<f32> {
 fn half_at(b: u32) -> u32 { return (pay[b + lane / 2u] >> (16u * (lane & 1u))) & 0xffffu; }
 ";
 
-fn nf_unit(fmt: Fmt) -> String {
-    let mut s = String::new();
-    match fmt {
-        Fmt::Nf4 => {
-            s += "let b = (rb * units + u) * 256u + lane * 4u;\nsc = f16_at((rb * (units / 2u) + u / 2u) * 32u + lane);\n";
+/// One unit of a normal-float format with `bits` per weight. `rb` indexes row blocks from word
+/// `pay0` of the payload and entry `sc0` of the scales.
+fn nf_unit(bits: u32, rb: &str, pay0: &str, sc0: &str) -> String {
+    let mut s = format!("let n = {rb};\n");
+    match bits {
+        4 => {
+            s += &format!("let b = {pay0} + (n * units + u) * 256u + lane * 4u;\nsc = f16_at({sc0} + (n * (units / 2u) + u / 2u) * 32u + lane);\n");
             for i in 0..16 {
                 if i % 2 == 0 {
                     writeln!(s, "let v{} = pay[b + {}u];", i / 2, i / 8 * 128 + i / 2 % 4).unwrap();
                 }
-                writeln!(s, "w[{i}] = vec4<f32>(lut[(v{0} >> {1}u) & 0xffu], lut[(v{0} >> {2}u) & 0xffu]) * sc;", i / 2, i % 2 * 16, i % 2 * 16 + 8).unwrap();
+                writeln!(s, "w[{i}] = vec4<f32>(nf4[(v{0} >> {1}u) & 0xffu], nf4[(v{0} >> {2}u) & 0xffu]) * sc;", i / 2, i % 2 * 16, i % 2 * 16 + 8).unwrap();
             }
         }
         _ => {
-            let nf5 = fmt == Fmt::Nf5;
-            s += if nf5 {
-                "let b = (rb * units + u) * 320u; let h = b + 256u + lane * 2u; let lo = b + lane * 4u;\nsc = f16_at((rb * units + u) * 32u + lane);\n"
+            let nf5 = bits == 5;
+            s += &if nf5 {
+                format!("let b = {pay0} + (n * units + u) * 320u; let h = b + 256u + lane * 2u; let lo = b + lane * 4u;\nsc = f16_at({sc0} + (n * units + u) * 32u + lane);\n")
             } else {
-                "let b = (rb * (units / 2u) + u / 2u) * 384u; let h = b + 256u + lane * 4u + (u & 1u) * 2u; let lo = b + (u & 1u) * 128u + lane * 4u;\nsc = f16_at((rb * (units / 2u) + u / 2u) * 32u + lane);\n"
+                format!("let b = {pay0} + (n * (units / 2u) + u / 2u) * 384u; let h = b + 256u + lane * 4u + (u & 1u) * 2u; let lo = b + (u & 1u) * 128u + lane * 4u;\nsc = f16_at({sc0} + (n * (units / 2u) + u / 2u) * 32u + lane);\n")
             };
             s += "let h0 = pay[h]; let h1 = pay[h + 1u];\n";
             let (per, bits) = if nf5 { (2, 4) } else { (4, 2) };
@@ -131,11 +141,12 @@ fn nf_unit(fmt: Fmt) -> String {
 pub fn shader(fmt: Fmt, batched: bool) -> String {
     let expert = fmt == Fmt::Expert;
     let trellis = matches!(fmt, Fmt::Expert | Fmt::Head);
-    let lora = fmt == Fmt::Nf4;
+    let lora = matches!(fmt, Fmt::Nf4 | Fmt::AttnIn);
     let mut s = String::from(
         "// cols: input width; blocks: row blocks; t: input rows; strides in floats.
 // Experts: `side` 0 = gate+up (inputs shared by a token's experts), 1 = down; `per_tok` experts per token.
-struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_off: u32, lora: u32, side: u32, per_tok: u32 }
+// AttnIn: `side` 1 = k and v are NF5; `per_tok` inputs per token (1 shared, or q, k, v).
+struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_off: u32, lora: u32, side: u32, per_tok: u32, z_stride: u32, z_off: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> pay: array<u32>;
@@ -143,8 +154,8 @@ struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;
 ",
     );
-    s += if fmt == Fmt::Nf4 {
-        "@group(0) @binding(4) var<storage, read> lut: array<vec2<f32>>;\n"
+    s += if lora {
+        "@group(0) @binding(4) var<storage, read> nf4: array<vec2<f32>>;\n"
     } else if trellis {
         "@group(0) @binding(4) var<storage, read> lut: array<u32>;\n"
     } else {
@@ -153,12 +164,15 @@ struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_
     if lora {
         s += "@group(0) @binding(6) var<storage, read> la: array<u32>;\n@group(0) @binding(7) var<storage, read> lz: array<f32>;\n";
     }
+    if fmt == Fmt::AttnIn {
+        s += "@group(0) @binding(8) var<storage, read> lut: array<f32>;\n";
+    }
     if expert {
         s += "@group(0) @binding(6) var<storage, read> layout_of: array<vec4<u32>>;\n";
         s += if batched {
             "@group(0) @binding(7) var<storage, read> jobs: array<vec4<u32>>;\n@group(0) @binding(8) var<storage, read> sorted: array<u32>;\n"
         } else {
-            "@group(0) @binding(7) var<storage, read> ids: array<u32>;\n"
+            "@group(0) @binding(7) var<storage, read> route: array<vec2<u32>>;\n"
         };
     }
     let m = if batched { BATCH } else { 1 };
@@ -184,13 +198,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             "    let rb = wg % p.blocks; let first = wg / p.blocks * M;\n    if (first >= p.t) { return; }\n    let cnt = min(M, p.t - first);\n    if (lid < M) { rows[lid] = first + lid; }\n    workgroupBarrier();\n"
         }
         (true, false) => {
-            "    let rb = wg % p.blocks; let job = wg / p.blocks;\n    if (job >= p.t * p.per_tok) { return; }\n    let e = ids[job];\n    let y_row = job; let x_row = select(job, job / p.per_tok, p.side == 0u);\n"
+            "    let rb = wg % p.blocks; let job = wg / p.blocks;\n    if (job >= p.t * p.per_tok) { return; }\n    let e = route[job].x;\n    let y_row = job; let x_row = select(job, job / p.per_tok, p.side == 0u);\n"
         }
         (true, true) => {
             "    let rb = wg % p.blocks; let job = jobs[wg / p.blocks];\n    let e = job.x; let cnt = job.z;\n    if (lid < M) { rows[lid] = 0u; if (lid < cnt) { rows[lid] = sorted[job.y + lid]; } }\n    workgroupBarrier();\n"
         }
     };
     s += "    let units = p.cols / 64u;\n    let u0 = part * units / 4u;\n    let u1 = (part + 1u) * units / 4u;\n";
+    if fmt == Fmt::AttnIn {
+        s += "    let role = select(select(0u, 1u, rb >= 204u), 2u, rb >= 236u) * (p.per_tok / 3u);\n";
+        if !batched {
+            s = s.replace("let x_row = 0u;", "");
+            s += "    let x_row = role;\n";
+        }
+    }
     if trellis {
         s += "    let tiles = units / 9u;\n    var prev = 0u;\n";
         s += if expert {
@@ -210,12 +231,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     s += &match fmt {
         Fmt::Expert => trellis_unit(&[4, 5, 6, 7, 8]),
         Fmt::Head => trellis_unit(&[8]),
-        f => nf_unit(f),
+        Fmt::Nf4 => nf_unit(4, "rb", "0u", "0u"),
+        Fmt::Nf3 => nf_unit(3, "rb", "0u", "0u"),
+        Fmt::AttnIn => format!(
+            "if (p.side != 0u && rb >= 204u) {{\n{}}} else {{\n{}}}\n",
+            nf_unit(5, "rb - 204u", "1880064u", "117504u"),
+            nf_unit(4, "rb", "0u", "0u")
+        ),
     };
     if batched {
         s += "        for (var m = 0u; m < cnt; m++) {\n";
         s += if expert {
             "            let xb = select(rows[m], rows[m] / p.per_tok, p.side == 0u) * p.x_stride / 4u + u * 16u;\n"
+        } else if fmt == Fmt::AttnIn {
+            "            let xb = (rows[m] * p.per_tok + role) * p.x_stride / 4u + u * 16u;\n"
         } else {
             "            let xb = rows[m] * p.x_stride / 4u + u * 16u;\n"
         };
@@ -234,7 +263,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         // low-rank correction: row . A[row, 8 * part ..] z, added to this thread's partial sum
         write!(
             s,
-            "    if (p.lora != 0u) {{\n{open}        var a = 0.0;\n        for (var j = 0u; j < 4u; j++) {{\n            let v = unpack2x16float(la[(rb * 32u + lane) * 16u + part * 4u + j]);\n            let zb = {yrow} * 32u + part * 8u + j * 2u;\n            a += v.x * lz[zb] + v.y * lz[zb + 1u];\n        }}\n        red[{slot}lid] += a;\n{close}    }}\n"
+            "    if (p.lora != 0u{}) {{\n{open}        var a = 0.0;\n        for (var j = 0u; j < 4u; j++) {{\n            let v = unpack2x16float(la[(rb * 32u + lane) * 16u + part * 4u + j]);\n            let zb = {yrow} * p.z_stride + p.z_off + part * 8u + j * 2u;\n            a += v.x * lz[zb] + v.y * lz[zb + 1u];\n        }}\n        red[{slot}lid] += a;\n{close}    }}\n",
+            if fmt == Fmt::AttnIn { " && rb < 96u" } else { "" }
         )
         .unwrap();
     }

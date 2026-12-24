@@ -11,8 +11,8 @@
 
 use crate::codec::{self, Embedding};
 use crate::config::TextConfig;
-use crate::gpu::{Buf, Gpu, K, Recorder, Wg, grid};
-use crate::qmat::{BATCH, EXPERT_BLOCKS, Fmt};
+use crate::gpu::{Buf, Gpu, K, Recorder, Slice, Wg, grid};
+use crate::qmat::{ATTN_IN_ROWS, BATCH, EXPERT_BLOCKS, Fmt, GATE_OFF, KV_OFF, REL_OFF, SMALL};
 use crate::weights::Weights;
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
@@ -43,7 +43,7 @@ struct QMatrix {
     scales: Buf,
     cols: u32,
     rows: u32,
-    lora: Option<(Matrix, Buf)>, // B [32, cols] (unrotated inputs), A [rows, 32]
+    lora: Option<Buf>, // A [rows, 32]; B is applied by the kernel that prepares the input
 }
 
 struct Loader<'a> {
@@ -56,19 +56,35 @@ impl Loader<'_> {
         Ok(self.gpu.storage_init(name, self.w.get(name)?.data))
     }
     fn mat(&self, name: &str) -> Result<Matrix> {
-        self.mat_cat(&[name])
+        let t = self.w.get(name)?;
+        Ok(Matrix { buf: self.gpu.storage_init(name, &t.to_f16_bytes()?), n: t.shape[0] as u32, k: t.shape[1] as u32 })
     }
-    /// Row-concatenation of several [*, k] tensors.
-    fn mat_cat(&self, names: &[&str]) -> Result<Matrix> {
+    /// The rows of several tensors with equal width, as one f16 buffer. `None` inserts 32 zero rows.
+    fn stack(&self, label: &str, names: &[Option<String>], width: usize) -> Result<Buf> {
         let mut bytes = Vec::new();
-        let (mut n, mut k) = (0, 0);
         for name in names {
-            let t = self.w.get(name)?;
-            k = t.shape[1] as u32;
-            n += t.shape[0] as u32;
-            bytes.extend_from_slice(&t.to_f16_bytes()?);
+            match name {
+                Some(n) => bytes.extend(self.w.get(n)?.to_f16_bytes()?),
+                None => bytes.resize(bytes.len() + 32 * width * 2, 0),
+            }
         }
-        Ok(Matrix { buf: self.gpu.storage_init(names[0], &bytes), n, k })
+        Ok(self.gpu.storage_init(label, &bytes))
+    }
+    /// The raw bytes of several tensors back to back.
+    fn join(&self, names: &[String]) -> Result<Buf> {
+        let parts = names.iter().map(|n| Ok(self.w.get(n)?.data)).collect::<Result<Vec<_>>>()?;
+        Ok(self.gpu.storage_init(&names[0], &parts.concat()))
+    }
+    /// Short-convolution taps as [channel][lag 0..4].
+    fn taps(&self, name: &str) -> Result<Vec<f32>> {
+        let t = self.w.get(name)?;
+        let v = t.to_f32()?;
+        Ok(match t.shape {
+            // conv1d layout: oldest input first
+            [_, 1, 4] => v.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect(),
+            [4, c] => (0..c * 4).map(|i| v[i % 4 * c + i / 4]).collect(),
+            s => bail!("{name}: unexpected shape {s:?}"),
+        })
     }
     fn vec(&self, name: &str) -> Result<Buf> {
         Ok(self.gpu.storage_init(name, f32_bytes(&self.w.f32s(name)?)))
@@ -79,21 +95,6 @@ impl Loader<'_> {
         let width = self.w.get(&sg)?.shape[0] as u32;
         Ok(Rot { sg: self.vec(&sg)?, q: self.vec(&q)?, k, n: width / k })
     }
-    fn attn(&self, l: usize, m: &str, rows: u32, cols: u32) -> Result<QMatrix> {
-        let p = format!("L{l:02}.attn.{m}.");
-        let bytes = self.w.get(&format!("{p}pay"))?.data.len() as u64;
-        let fmt = match bytes * 8 / (rows as u64 * cols as u64) {
-            4 => Fmt::Nf4,
-            5 => Fmt::Nf5,
-            b => bail!("{p}pay: unsupported width of {b} bits"),
-        };
-        let (a, b) = (format!("{p}eora_A"), format!("{p}eora_B"));
-        let lora = if self.w.has(&a) { Some((self.mat(&b)?, self.raw(&a)?)) } else { None };
-        if lora.is_some() && fmt != Fmt::Nf4 {
-            bail!("{p}: low-rank correction on an unexpected format");
-        }
-        Ok(QMatrix { fmt, pay: self.raw(&format!("{p}pay"))?, scales: self.raw(&format!("{p}sc"))?, cols, rows, lora })
-    }
 }
 
 /// One side (gate+up or down) of a layer's experts.
@@ -103,55 +104,43 @@ struct ExpertSide {
     rot: Rot,
 }
 
-struct Ctrl {
-    down: Matrix, // [64, 2D]
-    fg: Matrix,   // [2D, 64]: forget rows then gain rows
-}
-
 struct LayerW {
     full: bool,
-    rot_in: Rot,
-    rot_o: Rot,
-    wq: QMatrix,
-    wk: QMatrix,
-    wv: QMatrix,
-    wr: QMatrix,
-    wgate: QMatrix,
+    /// Distinct q, k, v input norms of full layers, else one repeated.
+    in_norm: Buf,
+    in_rot: Rot,
+    in_dense: Buf, // sinks 24 | q low-rank B 32 | k taps 32 | v taps 32, rows of D
+    proj: QMatrix, // q | gate | rel | k | v
+    kv_bits: u64,
+    clip_scales: Buf, // q 3072 | rel 384
+    kv_taps: Buf,
+    rel_profile: Buf,
+    rel_extent: u32,
+    window: u32,
+    o_rot: Rot,
+    o_dense: Buf,
     wo: QMatrix,
-    wsink: Matrix,
-    router: Matrix,
-    router_bias: Buf,
+    attn_taps: Buf,
+    mlp_norm: Buf, // D norm weights, then the router bias
+    router: Buf,
     gu: ExpertSide,
     dn: ExpertSide,
     expert_layout: Buf,
-    k_dyn: Option<Matrix>,
-    v_dyn: Option<Matrix>,
-    k_conv: Buf,
-    v_conv: Buf,
-    q_scale: Buf,
-    rel_scale: Buf,
-    rel_proj: Buf,
-    rel_extent: u32,
-    window: u32,
-    norm_q: Buf,
-    norm_k: Buf,
-    norm_v: Buf,
-    mlp_norm: Buf,
-    attn_conv: Buf,
-    mlp_conv: Buf,
+    mlp_taps: Buf,
     attn_q: Option<Buf>,
     n_attn_q: u32,
     mlp_q: Buf,
-    ctrl: Option<[Ctrl; 4]>,
+    /// Message gates of looped layers, stacked in the order q, k, v, mlp.
+    gate_down: Option<Buf>, // [4][64][2D]
+    gate_fg: Option<Buf>,   // [4][2D][64]
 }
 
-/// Per layer-application state: KV cache and the four conv histories.
+/// Per layer-application state: KV cache and the conv histories.
 struct AppState {
     k: Buf,
     v: Buf,
     cap: u32,
-    hk: Buf,
-    hv: Buf,
+    hkv: Buf,
     ha: Buf,
     hm: Buf,
 }
@@ -162,47 +151,28 @@ struct Acts {
     embedded: Buf,
     blocks: Buf, // [4][tm][D]
     prev: Buf,   // [2][tm][D]: previous pass block (layer core_end - block input) and output
-    ares: [Buf; 3],
-    msg: [Buf; 4],
-    gated: [Buf; 4],
-    x: [Buf; 3],  // normalised q, k, v inputs
-    xr: [Buf; 3], // the same, rotated
-    cat: [Buf; 4],
-    g64: [Buf; 4],
-    fg: [Buf; 4],
-    lora: Buf,
-    q: Buf,
-    klin: Buf,
-    vlin: Buf,
-    kc: Buf,
-    vc: Buf,
-    dk: Buf,
-    dv: Buf,
-    rs: Buf,
-    sinks: Buf,
-    gate: Buf,
+    ares: Buf,   // [3][tm][D] sources of q, k, v
+    msg: Buf,    // [4][tm][D]
+    gated: Buf,  // [4][tm][D]
+    xr: Buf,     // [t][roles][D] normalised and rotated
+    small: Buf,  // [t][SMALL]
+    proj: Buf,   // [t][ATTN_IN_ROWS]
     ao: Buf,
     part: Buf,
-    go: Buf,  // gated attention output
-    gor: Buf, // rotated
+    gor: Buf,
+    lora: Buf,
     o: Buf,
-    c: Buf,
     resid: Buf,
     m: Buf,
-    xm: Buf,
     xmr: Buf,
-    rlog: Buf,
-    ids: Buf,
-    wts: Buf,
+    route: Buf, // [t][k] (expert, weight)
     sorted: Buf,
     jobs: Buf,
     args: Buf,
     h: Buf,    // [assignment][2 I] gate and up activations
-    act: Buf,  // [assignment][I]
-    actr: Buf, // rotated
+    actr: Buf, // [assignment][I] rotated activations
     y2: Buf,   // [assignment][D]
     mo: Buf,
-    mc: Buf,
     fin: Buf,
     finn: Buf,
     finr: Buf,
@@ -242,7 +212,6 @@ pub struct Model {
     msg_q: Buf, // [loop layers][4][D] (q, k, v, mlp)
     head: Head,
     tables: Tables,
-    ones: Buf,
     zeros: Buf,
     apps: Vec<AppState>,
     acts: Acts,
@@ -264,7 +233,7 @@ pub struct ModelOptions {
 }
 
 const D: usize = 2304;
-const MAX_SPLITS: usize = 64;
+const MAX_SPLITS: u32 = 64;
 /// Largest prefill chunk: keeps the expert dispatch below 65535 workgroups.
 pub const MAX_CHUNK: usize = 1024;
 /// Layer applications per submission while prefilling (OS watchdogs reset long submissions).
@@ -307,15 +276,9 @@ impl Model {
             let full = !cfg.is_local(l);
             let a = format!("{p}self_attn.");
             let conv = if full { "static_weight" } else { "conv1d.weight" };
-            let k_conv = ld.vec(&format!("{a}k_proj.sconv.{conv}"))?;
-            let v_conv = ld.vec(&format!("{a}v_proj.sconv.{conv}"))?;
-            let (k_dyn, v_dyn) = if full {
-                (Some(ld.mat(&format!("{a}k_proj.sconv.weight_proj.weight"))?), Some(ld.mat(&format!("{a}v_proj.sconv.weight_proj.weight"))?))
-            } else {
-                (None, None)
-            };
-            let norm = |n: &str| ld.vec(&format!("{p}{}input_layernorm.weight", if full { n } else { "" }));
-            let (norm_q, norm_k, norm_v) = (norm("q_")?, norm("k_")?, norm("v_")?);
+            let kv_taps = [ld.taps(&format!("{a}k_proj.sconv.{conv}"))?, ld.taps(&format!("{a}v_proj.sconv.{conv}"))?].concat();
+            let norms = ["q_", "k_", "v_"].map(|n| w.f32s(&format!("{p}{}input_layernorm.weight", if full { n } else { "" })));
+            let in_norm = norms.into_iter().collect::<Result<Vec<_>>>()?.concat();
             let (attn_q, n_attn_q) = if l > 0 {
                 let v = w.f32s(&format!("{p}attention_input.query"))?;
                 (Some(gpu.storage_init("attention_input", f32_bytes(&v))), (v.len() / D) as u32)
@@ -323,54 +286,61 @@ impl Model {
                 (None, 0)
             };
             let in_loop = l >= lc.core_start && l < lc.core_end;
-            let ctrl = if in_loop {
-                let c = |n: &str| -> Result<Ctrl> {
-                    let b = format!("{p}{n}_message_gate.");
-                    Ok(Ctrl { down: ld.mat(&format!("{b}down_proj.weight"))?, fg: ld.mat_cat(&[&format!("{b}forget_gate_proj.weight"), &format!("{b}message_gate_proj.weight")])? })
-                };
-                Some([c("q")?, c("k")?, c("v")?, c("mlp")?])
-            } else {
-                None
+            let gates = |parts: &[&str]| -> Result<Vec<Option<String>>> {
+                Ok(["q", "k", "v", "mlp"].iter().flat_map(|g| parts.iter().map(move |s| Some(format!("side.layers.{l}.{g}_message_gate.{s}.weight")))).collect())
             };
+            let (gate_down, gate_fg) = if in_loop {
+                (Some(ld.stack("gate_down", &gates(&["down_proj"])?, 2 * D)?), Some(ld.stack("gate_fg", &gates(&["forget_gate_proj", "message_gate_proj"])?, 64)?))
+            } else {
+                (None, None)
+            };
+            let am = |m: &str, s: &str| format!("L{l:02}.attn.{m}.{s}");
+            let kv_bits = w.get(&am("k", "pay"))?.data.len() as u64 * 8 / (1024 * D as u64);
+            if w.get(&am("v", "pay"))?.data.len() != w.get(&am("k", "pay"))?.data.len() || !(4..=5).contains(&kv_bits) {
+                bail!("layer {l}: unsupported k/v projection format");
+            }
+            let order = ["q", "og", "rel", "k", "v"];
+            let a_of = |m: &str| -> Result<Option<Buf>> { if w.has(&am(m, "eora_A")) { Ok(Some(ld.raw(&am(m, "eora_A"))?)) } else { Ok(None) } };
+            let b_of = |m: &str| w.has(&am(m, "eora_B")).then(|| am(m, "eora_B"));
+            let dyn_taps = |m: &str| full.then(|| format!("{a}{m}_proj.sconv.weight_proj.weight"));
             let side = |s: &str| -> Result<ExpertSide> {
                 Ok(ExpertSide { pay: ld.raw(&format!("L{l:02}.moe.{s}_pay"))?, alpha: ld.raw(&format!("L{l:02}.moe.{s}_al"))?, rot: ld.rot(&format!("L{l:02}."), &format!(".{s}"))? })
             };
             let rel_extent = if full { cfg.rel_extent } else { cfg.sliding_window_size } as u32;
             layers.push(LayerW {
                 full,
-                rot_in: ld.rot(&format!("L{l:02}."), ".attn_in")?,
-                rot_o: ld.rot(&format!("L{l:02}."), ".o_in")?,
-                wq: ld.attn(l, "q", 3072, 2304)?,
-                wk: ld.attn(l, "k", 1024, 2304)?,
-                wv: ld.attn(l, "v", 1024, 2304)?,
-                wr: ld.attn(l, "rel", 384, 2304)?,
-                wgate: ld.attn(l, "og", 3072, 2304)?,
-                wo: ld.attn(l, "o", 2304, 3072)?,
-                wsink: ld.mat(&format!("{a}sink_proj.weight"))?,
-                router: ld.mat(&format!("{p}mlp.gate.weight"))?,
-                router_bias: gpu.storage_init("router_bias", f32_bytes(&bias[l * ne..(l + 1) * ne])),
+                in_norm: gpu.storage_init("in_norm", f32_bytes(&in_norm)),
+                in_rot: ld.rot(&format!("L{l:02}."), ".attn_in")?,
+                in_dense: ld.stack("in_dense", &[Some(format!("{a}sink_proj.weight")), b_of("q"), dyn_taps("k"), dyn_taps("v")], D)?,
+                proj: QMatrix {
+                    fmt: Fmt::AttnIn,
+                    pay: ld.join(&order.map(|m| am(m, "pay")))?,
+                    scales: ld.join(&order.map(|m| am(m, "sc")))?,
+                    cols: D as u32,
+                    rows: ATTN_IN_ROWS,
+                    lora: a_of("q")?,
+                },
+                kv_bits,
+                clip_scales: ld.join(&[format!("{a}q_proj.norm.scale"), format!("{a}relative_position_bias.norm.scale")])?,
+                kv_taps: gpu.storage_init("kv_taps", f32_bytes(&kv_taps)),
+                rel_profile: ld.vec(&format!("{a}relative_position_bias.proj"))?,
+                rel_extent,
+                window: if full { 0 } else { cfg.sliding_window_size as u32 },
+                o_rot: ld.rot(&format!("L{l:02}."), ".o_in")?,
+                o_dense: ld.stack("o_dense", &[b_of("o")], 3072)?,
+                wo: QMatrix { fmt: Fmt::Nf4, pay: ld.raw(&am("o", "pay"))?, scales: ld.raw(&am("o", "sc"))?, cols: 3072, rows: D as u32, lora: a_of("o")? },
+                attn_taps: gpu.storage_init("attn_taps", f32_bytes(&ld.taps(&format!("{p}post_attention_convolution.conv1d.weight"))?)),
+                mlp_norm: gpu.storage_init("mlp_norm", f32_bytes(&[&w.f32s(&format!("{p}post_attention_layernorm.weight"))?[..], &bias[l * ne..(l + 1) * ne]].concat())),
+                router: ld.stack("router", &[Some(format!("{p}mlp.gate.weight"))], D)?,
                 gu: side("gu")?,
                 dn: side("dn")?,
                 expert_layout: ld.raw(&format!("L{l:02}.moe.meta"))?,
-                k_dyn,
-                v_dyn,
-                k_conv,
-                v_conv,
-                q_scale: ld.vec(&format!("{a}q_proj.norm.scale"))?,
-                rel_scale: ld.vec(&format!("{a}relative_position_bias.norm.scale"))?,
-                rel_proj: ld.vec(&format!("{a}relative_position_bias.proj"))?,
-                rel_extent,
-                window: if full { 0 } else { cfg.sliding_window_size as u32 },
-                norm_q,
-                norm_k,
-                norm_v,
-                mlp_norm: ld.vec(&format!("{p}post_attention_layernorm.weight"))?,
-                attn_conv: ld.vec(&format!("{p}post_attention_convolution.conv1d.weight"))?,
-                mlp_conv: ld.vec(&format!("{p}post_mlp_convolution.conv1d.weight"))?,
+                mlp_taps: gpu.storage_init("mlp_taps", f32_bytes(&ld.taps(&format!("{p}post_mlp_convolution.conv1d.weight"))?)),
                 attn_q,
                 n_attn_q,
                 mlp_q: ld.vec(&format!("{p}mlp_input.query"))?,
-                ctrl,
+                gate_down,
+                gate_fg,
             });
         }
         let n_loop = lc.core_end - lc.core_start;
@@ -409,13 +379,11 @@ impl Model {
             let full = !cfg.is_local(layer);
             let cap = if full { opts.ctx } else { (cfg.sliding_window_size + opts.chunk + opts.rewind_slack).min(opts.ctx) } as u32;
             let kv_bytes = cfg.num_key_value_heads as u64 * cap as u64 * 128 * 2;
-            let kvh = cfg.num_key_value_heads * 128;
             apps.push(AppState {
                 k: gpu.storage("kcache", kv_bytes),
                 v: gpu.storage("vcache", kv_bytes),
                 cap,
-                hk: gpu.storage("hist", (4 * kvh * 4) as u64),
-                hv: gpu.storage("hist", (4 * kvh * 4) as u64),
+                hkv: gpu.storage("hist", 4 * 2048 * 4),
                 ha: gpu.storage("hist", (4 * D * 4) as u64),
                 hm: gpu.storage("hist", (4 * D * 4) as u64),
             });
@@ -425,54 +393,33 @@ impl Model {
         let topk = cfg.num_experts_per_tok;
         let a = tm * topk;
         let inter = cfg.intermediate_size;
-        let quad = |n: usize| [f(n), f(n), f(n), f(n)];
-        let trip = |n: usize| [f(n), f(n), f(n)];
         let acts = Acts {
             cur: f(tm * D),
             embedded: f(tm * D),
             blocks: f(4 * tm * D),
             prev: f(2 * tm * D),
-            ares: trip(tm * D),
-            msg: quad(tm * D),
-            gated: quad(tm * D),
-            x: trip(tm * D),
-            xr: trip(tm * D),
-            cat: quad(tm * 2 * D),
-            g64: quad(tm * 64),
-            fg: quad(tm * 2 * D),
-            lora: f(tm * 32),
-            q: f(tm * 3072),
-            klin: f(tm * 1024),
-            vlin: f(tm * 1024),
-            kc: f(tm * 1024),
-            vc: f(tm * 1024),
-            dk: f(tm * 32),
-            dv: f(tm * 32),
-            rs: f(tm * 384),
-            sinks: f(tm * 32),
-            gate: f(tm * 3072),
+            ares: f(3 * tm * D),
+            msg: f(4 * tm * D),
+            gated: f(4 * tm * D),
+            xr: f(tm * 3 * D),
+            small: f(tm * SMALL as usize),
+            proj: f(tm * ATTN_IN_ROWS as usize),
             ao: f(tm * 3072),
-            part: f(24 * 8 * MAX_SPLITS * 130),
-            go: f(tm * 3072),
+            part: f(24 * MAX_SPLITS as usize * 130),
             gor: f(tm * 3072),
+            lora: f(tm * 32),
             o: f(tm * D),
-            c: f(tm * D),
             resid: f(tm * D),
             m: f(tm * D),
-            xm: f(tm * D),
             xmr: f(tm * D),
-            rlog: f(tm * ne),
-            ids: f(a),
-            wts: f(a),
+            route: f(a * 2),
             sorted: f(a),
             jobs: f((a / BATCH as usize + ne) * 4),
             args: f(4),
             h: f(a * 2 * inter),
-            act: f(a * inter),
             actr: f(a * inter),
             y2: f(a * D),
             mo: f(tm * D),
-            mc: f(tm * D),
             fin: f(D),
             finn: f(D),
             finr: f(D),
@@ -481,9 +428,8 @@ impl Model {
             logit_stage: gpu.readback_buffer((n_vocab * 4) as u64),
             dbg_stage: gpu.readback_buffer((tm * D * 4) as u64),
         };
-        let snap_bytes: u64 = apps.iter().map(|a| a.hk.size + a.hv.size + a.ha.size + a.hm.size).sum();
+        let snap_bytes: u64 = apps.iter().map(|a| a.hkv.size + a.ha.size + a.hm.size).sum();
         let snap = gpu.storage("snapshot", snap_bytes);
-        let ones = gpu.storage_init("ones", f32_bytes(&vec![1.0f32; 2 * D]));
         let zeros = gpu.storage("zeros", 64 * 4);
         tracing::info!("model GPU buffers: {:.2} GB", crate::metrics::GPU_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9);
         Ok(Self {
@@ -495,7 +441,6 @@ impl Model {
             msg_q: ld.vec("side.message_input.query")?,
             head,
             tables,
-            ones,
             zeros,
             embedding: Embedding::load(&w)?,
             apps,
@@ -512,7 +457,7 @@ impl Model {
     }
 
     fn hist_bufs(&self) -> impl Iterator<Item = &Buf> {
-        self.apps.iter().flat_map(|a| [&a.hk, &a.hv, &a.ha, &a.hm])
+        self.apps.iter().flat_map(|a| [&a.hkv, &a.ha, &a.hm])
     }
 
     /// Remember the conv state at position `pos` (call when the model has consumed `pos` rows).
@@ -556,49 +501,36 @@ impl Model {
 
     // ---------------------------------------------------------------- dispatch helpers
 
-    fn matmul(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &Matrix, x: &Buf, y: &Buf, t: u32) {
-        self.matmul_at(gpu, rec, w, x, y, t, 0);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn matmul_at(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &Matrix, x: &Buf, y: &Buf, t: u32, y_off: u32) {
-        let (n, k) = (w.n, w.k);
-        if t == 1 {
-            gpu.dispatch(rec, K::Gemv, &[k, n, 0, y_off], &[x.all(), w.buf.all(), y.all()], grid(n.div_ceil(4)));
-        } else {
-            let (tn, tm) = (n.div_ceil(64), t.div_ceil(64));
-            gpu.dispatch(rec, K::Gemm, &[t, k, n, k, n, y_off, tn], &[x.all(), w.buf.all(), y.all()], grid(tn * tm));
-        }
+    /// y[y_off..] = W x for one row (dense f16 weights).
+    fn gemv(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &Matrix, x: &Buf, y: &Buf, y_off: u32) {
+        gpu.dispatch(rec, K::Gemv, &[w.k, w.n, 0, y_off], &[x.all(), w.buf.all(), y.all()], grid(w.n.div_ceil(4)));
     }
 
     fn rotate(&self, gpu: &mut Gpu, rec: &mut Recorder, r: &Rot, x: &Buf, y: &Buf, t: u32) {
         gpu.dispatch(rec, K::Rot, &[t, r.k, r.n], &[x.all(), r.sg.all(), r.q.all(), y.all()], grid(t * r.k));
     }
 
-    /// Low-rank part `z = B x` of matrices that carry a correction (`x` unrotated).
-    fn lora_in(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &QMatrix, x: &Buf, t: u32) {
-        if let Some((b, _)) = &w.lora {
-            self.matmul(gpu, rec, b, x, &self.acts.lora, t);
-        }
-    }
-
-    /// y[t, y_off..] = W x for rotated inputs `x`; `lora_in` must have run if `w` is corrected.
+    /// y[t, y_off..] = W x for rotated inputs `x`; `z` holds the low-rank products (stride, offset).
     #[allow(clippy::too_many_arguments)]
-    fn qmatmul(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &QMatrix, x: &Buf, y: &Buf, t: u32, y_off: u32) {
+    fn qmatmul(&self, gpu: &mut Gpu, rec: &mut Recorder, w: &QMatrix, x: &Buf, y: &Buf, t: u32, y_off: u32, z: Option<(&Buf, u32, u32)>, attn: Option<(u32, u32)>) {
         let blocks = w.rows / 32;
         let lut = match w.fmt {
-            Fmt::Nf4 => &self.tables.nf4,
-            Fmt::Nf5 => &self.tables.nf5,
+            Fmt::Nf4 | Fmt::AttnIn => &self.tables.nf4,
             Fmt::Nf3 => &self.tables.nf3,
             Fmt::Head => &self.tables.vocab,
             Fmt::Expert => &self.tables.experts,
         };
         let mut bufs = vec![x.all(), w.pay.all(), w.scales.all(), lut.all(), y.all()];
-        if w.fmt == Fmt::Nf4 {
-            bufs.push(w.lora.as_ref().map_or(&self.zeros, |l| &l.1).all());
-            bufs.push(self.acts.lora.all());
+        if matches!(w.fmt, Fmt::Nf4 | Fmt::AttnIn) {
+            bufs.push(w.lora.as_ref().unwrap_or(&self.zeros).all());
+            bufs.push(z.map_or(&self.zeros, |z| z.0).all());
         }
-        let params = [w.cols, blocks, t, w.cols, w.rows, y_off, w.lora.is_some() as u32];
+        if w.fmt == Fmt::AttnIn {
+            bufs.push(self.tables.nf5.all());
+        }
+        let (nf5, roles) = attn.unwrap_or((0, 1));
+        let (zs, zo) = z.map_or((0, 0), |z| (z.1, z.2));
+        let params = [w.cols, blocks, t, w.cols, w.rows, y_off, w.lora.is_some() as u32, nf5, roles, zs, zo];
         gpu.dispatch(rec, K::Q(w.fmt, t > 1), &params, &bufs, grid(blocks * t.div_ceil(BATCH)));
     }
 
@@ -609,68 +541,43 @@ impl Model {
         gpu.dispatch(rec, K::RmsNorm, &[t, D as u32, D as u32, y_stride, 0, y_off, eps.to_bits(), ws], &[x.all(), w.all(), y.all()], grid(t));
     }
 
+    /// Attention residual over block `slots` and `cur`; query `i` writes to `out[i * tm]`.
     #[allow(clippy::too_many_arguments)]
-    fn ew(&self, gpu: &mut Gpu, rec: &mut Recorder, mode: u32, n: u32, a: &Buf, b: &Buf, c: &Buf, y: &Buf) {
-        gpu.dispatch(rec, K::Ew, &[n, mode, D as u32, 0, 0, 0], &[a.all(), b.all(), c.all(), y.all()], grid(n.div_ceil(256)));
+    fn attn_res(&self, gpu: &mut Gpu, rec: &mut Recorder, blocks: &Buf, slots: u32, cur: &Buf, cur_off: u32, queries: &Buf, q_off: u32, nq: u32, out: &Buf, t: u32) {
+        let packed = (0..slots).fold(0u32, |acc, s| acc | (s << (4 * s)));
+        let stride = (self.tm * D) as u32;
+        let params = [t, D as u32, slots, nq, packed, q_off, stride, stride, 1e-6f32.to_bits(), cur_off, 0];
+        gpu.dispatch(rec, K::AttnRes, &params, &[blocks.all(), cur.all(), queries.all(), out.all()], grid(t));
     }
 
-
-    /// Attention residual over block slots (`nb` slots 0..nb or an explicit list) and `cur`.
+    /// Mix messages `first..first + n` into the rows of `h` (`h_stride` floats apart per gate).
     #[allow(clippy::too_many_arguments)]
-    fn attn_res(&self, gpu: &mut Gpu, rec: &mut Recorder, blocks: &Buf, slots: &[u32], cur: &Buf, cur_off: u32, queries: &Buf, q_off: u32, nq: u32, out: &[&Buf], t: u32) {
-        let packed = slots.iter().enumerate().fold(0u32, |acc, (i, &s)| acc | (s << (4 * i)));
-        let slot_stride = (self.tm * D) as u32;
-        // outputs are separate buffers; write them via one dispatch per query
-        for qi in 0..nq as usize {
-            gpu.dispatch(
-                rec,
-                K::AttnRes,
-                &[t, D as u32, slots.len() as u32, 1, packed, q_off + (qi * D) as u32, slot_stride, 0, 1e-6f32.to_bits(), cur_off, 0],
-                &[blocks.all(), cur.all(), queries.all(), out[qi].all()],
-                grid(t),
-            );
-        }
-    }
-
-    /// Message gates `(slot, h)`: y = (1 - tanh(f)) h + tanh(g) m, [f | g] = fg(down([rms(h), rms(m)])).
-    /// Stages of independent gates are interleaved so that they can overlap on the GPU.
-    fn msg_gates(&self, gpu: &mut Gpu, rec: &mut Recorder, ctrl: &[Ctrl; 4], jobs: &[(usize, &Buf)], t: u32) {
+    fn msg_gate(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, h: &Buf, h_stride: u32, first: u32, n: u32, t: u32) -> Result<()> {
+        let (down, fg) = lw.gate_down.as_ref().zip(lw.gate_fg.as_ref()).context("loop layer without message gates")?;
         let a = &self.acts;
-        let d = D as u32;
-        for &(i, h) in jobs {
-            self.rmsnorm(gpu, rec, h, &self.ones, &a.cat[i], t, 2 * d, 0);
-        }
-        for &(i, _) in jobs {
-            self.rmsnorm(gpu, rec, &a.msg[i], &self.ones, &a.cat[i], t, 2 * d, d);
-        }
-        for &(i, _) in jobs {
-            self.matmul(gpu, rec, &ctrl[i].down, &a.cat[i], &a.g64[i], t);
-        }
-        for &(i, _) in jobs {
-            self.matmul(gpu, rec, &ctrl[i].fg, &a.g64[i], &a.fg[i], t);
-        }
-        for &(i, h) in jobs {
-            self.ew(gpu, rec, 2, t * d, h, &a.msg[i], &a.fg[i], &a.gated[i]);
+        let eps = (self.cfg.rms_norm_eps as f32).to_bits();
+        gpu.dispatch(rec, K::MsgGate, &[t, first, n, h_stride, (self.tm * D) as u32, eps], &[h.all(), a.msg.all(), down.all(), fg.all(), a.gated.all()], grid(t * n));
+        Ok(())
+    }
+
+    /// Store a chunk's last conv inputs (single rows are stored by the conv kernels themselves).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_hist(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, hist: &Buf, c: u32, stride: u32, off: u32, t: u32, pos0: u32) {
+        if t > 1 {
+            gpu.dispatch(rec, K::ConvHist, &[t, c, pos0, stride, off], &[x.all(), hist.all()], grid((t.min(4) * c).div_ceil(256)));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conv(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, hist: &Buf, w: &Buf, dw: Option<&Buf>, y: &Buf, c: u32, t: u32, pos0: u32) {
-        let dynamic = dw.is_some() as u32;
-        let dwb = dw.unwrap_or(&self.zeros);
-        gpu.dispatch(rec, K::Conv, &[t, c, pos0, dynamic, 128, 32, c, 0], &[x.all(), hist.all(), w.all(), dwb.all(), y.all()], grid((t * c).div_ceil(256)));
-        gpu.dispatch(rec, K::ConvHist, &[t, c, pos0, c, 0], &[x.all(), hist.all()], grid((t.min(4) * c).div_ceil(256)));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scaled_clip(&self, gpu: &mut Gpu, rec: &mut Recorder, x: &Buf, scale: &Buf, t: u32, h: u32, dh: u32, thr: f64, log_scale: bool, pos0: u32) {
+    fn scaled_clip(&self, gpu: &mut Gpu, rec: &mut Recorder, off: u32, scale: Slice, t: u32, dh: u32, thr: f64, log_scale: bool, pos0: u32) {
         let c = &self.cfg;
+        let nh = c.num_attention_heads as u32;
         gpu.dispatch(
             rec,
             K::ScaledClip,
-            &[t, h, dh, h * dh, 0, 1, (thr as f32).to_bits(), log_scale as u32, (c.log_scaling_alpha as f32).to_bits(), (c.log_scaling_n_floor as f32).to_bits(), pos0],
-            &[scale.all(), x.all()],
-            grid(t * h),
+            &[t, nh, dh, ATTN_IN_ROWS, off, 1, (thr as f32).to_bits(), log_scale as u32, (c.log_scaling_alpha as f32).to_bits(), (c.log_scaling_n_floor as f32).to_bits(), pos0],
+            &[scale, self.acts.proj.all()],
+            grid(t * nh),
         );
     }
 
@@ -724,10 +631,10 @@ impl Model {
         gpu.dispatch(&mut rec, K::RmsNorm, &[1, D as u32, D as u32, D as u32, 0, 0, eps.to_bits(), 0], &[a.fin.all(), self.final_norm.all(), a.finn.all()], grid(1));
         let h = &self.head;
         self.rotate(gpu, &mut rec, &h.rot, &a.finn, &a.finr, 1);
-        self.qmatmul(gpu, &mut rec, &h.t1, &a.finr, &a.rows, 1, 0);
-        self.qmatmul(gpu, &mut rec, &h.t2, &a.finr, &a.rows, 1, h.t1.rows);
-        self.qmatmul(gpu, &mut rec, &h.t3, &a.finr, &a.rows, 1, h.t1.rows + h.t2.rows);
-        self.matmul_at(gpu, &mut rec, &h.t0, &a.finn, &a.rows, 1, h.t1.rows + h.t2.rows + h.t3.rows);
+        self.qmatmul(gpu, &mut rec, &h.t1, &a.finr, &a.rows, 1, 0, None, None);
+        self.qmatmul(gpu, &mut rec, &h.t2, &a.finr, &a.rows, 1, h.t1.rows, None, None);
+        self.qmatmul(gpu, &mut rec, &h.t3, &a.finr, &a.rows, 1, h.t1.rows + h.t2.rows, None, None);
+        self.gemv(gpu, &mut rec, &h.t0, &a.finn, &a.rows, h.t1.rows + h.t2.rows + h.t3.rows);
         let n = self.n_vocab as u32;
         let cap = (self.cfg.final_logit_softcapping as f32).to_bits();
         gpu.dispatch(&mut rec, K::Head, &[n, cap], &[a.rows.all(), h.row_of.all(), a.logits.all()], grid(n.div_ceil(256)));
@@ -750,144 +657,136 @@ impl Model {
         let lc = &self.cfg.loop_config;
         let block = self.cfg.n_layers_per_attn_res_block;
         let d = D as u32;
-        let n = t * d;
         let so = (self.tm * D) as u32;
         let lw = &self.layers[l];
         let a = &self.acts;
         let st = &self.apps[app];
-        let nb_before = l.div_ceil(block);
         let boundary = l % block == 0;
-        let slots_before: Vec<u32> = (0..nb_before as u32).collect();
-        let ctrl = if pass > 0 { Some(lw.ctrl.as_ref().context("loop layer without message gates")?) } else { None };
-
-        // ---- attention inputs: up to three different sources for q, k and v
-        if pass > 0 {
-            let qoff = (l - lc.core_start) as u32 * 4 * d;
-            self.attn_res(gpu, &mut rec, &a.prev, &[0], &a.prev, so, &self.msg_q, qoff, 4, &[&a.msg[0], &a.msg[1], &a.msg[2], &a.msg[3]], t);
-        }
-        let mut src: [&Buf; 3] = [&a.cur; 3];
-        if let Some(qb) = &lw.attn_q {
-            let nq = lw.n_attn_q;
-            let out = [&a.ares[0], &a.ares[1], &a.ares[2]];
-            self.attn_res(gpu, &mut rec, &a.blocks, &slots_before, &a.cur, 0, qb, 0, nq, &out[..nq as usize], t);
-            src = if nq == 3 { out } else { [out[0]; 3] };
-        }
-        if let Some(c) = ctrl {
-            self.msg_gates(gpu, &mut rec, c, &[(0, src[0]), (1, src[1]), (2, src[2])], t);
-            src = [&a.gated[0], &a.gated[1], &a.gated[2]];
-        }
-        // local layers without messages feed one normalised input to all projections
-        let distinct = if lw.full || ctrl.is_some() { 3 } else { 1 };
-        let norms = [&lw.norm_q, &lw.norm_k, &lw.norm_v];
-        for i in 0..distinct {
-            self.rmsnorm(gpu, &mut rec, src[i], norms[i], &a.x[i], t, d, 0);
-        }
-        for i in 0..distinct {
-            self.rotate(gpu, &mut rec, &lw.rot_in, &a.x[i], &a.xr[i], t);
-        }
-        let at = |i: usize| if distinct == 3 { i } else { 0 };
-        let (xq, xk, xv) = (&a.x[0], &a.x[at(1)], &a.x[at(2)]);
-        let (xqr, xkr, xvr) = (&a.xr[0], &a.xr[at(1)], &a.xr[at(2)]);
-
-        // ---- attention
+        let looped = pass > 0;
         let c = &self.cfg;
-        let nh = c.num_attention_heads as u32;
-        let nkv = c.num_key_value_heads as u32;
-        self.lora_in(gpu, &mut rec, &lw.wq, xq, t);
-        self.matmul(gpu, &mut rec, &lw.wsink, xq, &a.sinks, t);
-        if lw.full {
-            self.matmul(gpu, &mut rec, lw.k_dyn.as_ref().unwrap(), xk, &a.dk, t);
-            self.matmul(gpu, &mut rec, lw.v_dyn.as_ref().unwrap(), xv, &a.dv, t);
-        }
-        self.qmatmul(gpu, &mut rec, &lw.wr, xqr, &a.rs, t, 0);
-        self.qmatmul(gpu, &mut rec, &lw.wgate, xqr, &a.gate, t, 0);
-        self.qmatmul(gpu, &mut rec, &lw.wk, xkr, &a.klin, t, 0);
-        self.qmatmul(gpu, &mut rec, &lw.wv, xvr, &a.vlin, t, 0);
-        self.qmatmul(gpu, &mut rec, &lw.wq, xqr, &a.q, t, 0);
-        self.scaled_clip(gpu, &mut rec, &a.q, &lw.q_scale, t, nh, 128, c.qk_l2_clip_threshold, lw.full, pos0);
-        self.scaled_clip(gpu, &mut rec, &a.rs, &lw.rel_scale, t, nh, 16, c.rel_l2_clip_threshold, lw.full, pos0);
-        let kvw = nkv * 128;
-        let (dk, dv) = if lw.full { (Some(&a.dk), Some(&a.dv)) } else { (None, None) };
-        self.conv(gpu, &mut rec, &a.klin, &st.hk, &lw.k_conv, dk, &a.kc, kvw, t, pos0);
-        self.conv(gpu, &mut rec, &a.vlin, &st.hv, &lw.v_conv, dv, &a.vc, kvw, t, pos0);
-        let thr = (c.qk_l2_clip_threshold as f32).to_bits();
         let eps = (c.rms_norm_eps as f32).to_bits();
-        gpu.dispatch(&mut rec, K::KvStore, &[t, nkv, pos0, st.cap, 0, thr, eps, kvw], &[a.kc.all(), st.k.all()], grid(t * nkv));
-        gpu.dispatch(&mut rec, K::KvStore, &[t, nkv, pos0, st.cap, 1, thr, eps, kvw], &[a.vc.all(), st.v.all()], grid(t * nkv));
-        let qblocks = t.div_ceil(8);
-        let scale = (1.0f32 / 128f32.sqrt()).to_bits();
-        // split-K over the key range for short query blocks (decode)
-        let last = pos0 + t - 1;
-        let first = if lw.window > 0 { (pos0 + 1).saturating_sub(lw.window) } else { 0 } / 32 * 32;
-        let span = last + 1 - first;
-        let (splits, split_len) = if t <= 8 && span > 256 {
-            let s = span.div_ceil(256).min(MAX_SPLITS as u32);
-            (s, span.div_ceil(s).next_multiple_of(32))
-        } else {
-            (1, span)
-        };
+        let nh = c.num_attention_heads as u32;
+
+        // ---- attention inputs: one row per token, or different ones for q, k and v
+        if looped {
+            let qoff = (l - lc.core_start) as u32 * 4 * d;
+            self.attn_res(gpu, &mut rec, &a.prev, 1, &a.prev, so, &self.msg_q, qoff, 4, &a.msg, t);
+        }
+        let (mut src, mut stride) = (&a.cur, 0);
+        if let Some(qb) = &lw.attn_q {
+            self.attn_res(gpu, &mut rec, &a.blocks, l.div_ceil(block) as u32, &a.cur, 0, qb, 0, lw.n_attn_q, &a.ares, t);
+            (src, stride) = (&a.ares, if lw.n_attn_q == 3 { so } else { 0 });
+        }
+        if looped {
+            self.msg_gate(gpu, &mut rec, lw, src, stride, 0, 3, t)?;
+            (src, stride) = (&a.gated, so);
+        }
+        let roles = if lw.full || looped { 3 } else { 1 };
+        let q_rows = nh + if lw.proj.lora.is_some() { 32 } else { 0 };
         gpu.dispatch(
             &mut rec,
-            K::Attention,
-            &[t, nh, nkv, pos0, st.cap, lw.window, lw.rel_extent, scale, nh * 128, nh * 16, nh, qblocks, splits, split_len],
-            &[a.q.all(), st.k.all(), st.v.all(), a.rs.all(), lw.rel_proj.all(), a.sinks.all(), a.ao.all(), a.part.all()],
-            grid(nh * qblocks * splits),
+            K::AttnIn,
+            &[t, roles, stride, eps, q_rows, if lw.full { 32 } else { 0 }],
+            &[src.all(), lw.in_norm.all(), lw.in_rot.sg.all(), lw.in_rot.q.all(), lw.in_dense.all(), a.xr.all(), a.small.all()],
+            grid(t * roles),
         );
-        if splits > 1 {
-            gpu.dispatch(&mut rec, K::AttnCombine, &[t, nh, splits, nh], &[a.part.all(), a.sinks.all(), a.ao.all()], grid(t * nh));
-        }
-        self.ew(gpu, &mut rec, 1, t * nh * 128, &a.ao, &a.gate, &a.gate, &a.go);
-        self.lora_in(gpu, &mut rec, &lw.wo, &a.go, t);
-        self.rotate(gpu, &mut rec, &lw.rot_o, &a.go, &a.gor, t);
-        self.qmatmul(gpu, &mut rec, &lw.wo, &a.gor, &a.o, t, 0);
-        self.conv(gpu, &mut rec, &a.o, &st.ha, &lw.attn_conv, None, &a.c, D as u32, t, pos0);
+        self.qmatmul(gpu, &mut rec, &lw.proj, &a.xr, &a.proj, t, 0, Some((&a.small, SMALL, nh)), Some(((lw.kv_bits == 5) as u32, roles)));
 
-        // ---- residual / block boundary
-        if boundary {
-            gpu.copy_inline(&mut rec, &a.cur, 0, &a.blocks, ((l / block) as u32 * so * 4) as u64, (n * 4) as u64);
-            gpu.copy_inline(&mut rec, &a.c, 0, &a.resid, 0, (n * 4) as u64);
+        // ---- attention
+        let q_thr = c.qk_l2_clip_threshold;
+        let kv = [t, pos0, st.cap, lw.full as u32, ATTN_IN_ROWS, KV_OFF, (q_thr as f32).to_bits(), eps];
+        gpu.dispatch(&mut rec, K::KvStore, &kv, &[a.proj.all(), lw.kv_taps.all(), a.small.all(), st.hkv.all(), st.k.all(), st.v.all()], grid(t * 16));
+        self.conv_hist(gpu, &mut rec, &a.proj, &st.hkv, 2048, ATTN_IN_ROWS, KV_OFF, t, pos0);
+        let scale = (1.0f32 / 128f32.sqrt()).to_bits();
+        let mut splits = 0;
+        if t == 1 {
+            // spread the key range over workgroups of at least 128 keys
+            let start = if lw.window > 0 { (pos0 + 1).saturating_sub(lw.window) } else { 0 } / 128 * 128;
+            let span = pos0 + 1 - start;
+            splits = span.div_ceil(128).min(MAX_SPLITS);
+            let split_len = span.div_ceil(splits).next_multiple_of(128);
+            let tau = if lw.full { 1.0 + c.log_scaling_alpha * ((pos0 + 1) as f64 / c.log_scaling_n_floor).max(1.0).ln() } else { 1.0 };
+            let f = |x: f64| (x as f32).to_bits();
+            gpu.dispatch(
+                &mut rec,
+                K::Attention1,
+                &[pos0, st.cap, lw.window, lw.rel_extent, start, splits, split_len, scale, f(q_thr), f(c.rel_l2_clip_threshold), f(tau)],
+                &[a.proj.all(), lw.clip_scales.all(), st.k.all(), st.v.all(), lw.rel_profile.all(), a.part.all()],
+                grid(nh * splits),
+            );
         } else {
-            self.ew(gpu, &mut rec, 0, n, &a.cur, &a.c, &a.c, &a.resid);
+            let part = |buf, offset, size| Slice { buf, offset, size };
+            self.scaled_clip(gpu, &mut rec, 0, part(&lw.clip_scales, 0, 3072 * 4), t, 128, q_thr, lw.full, pos0);
+            self.scaled_clip(gpu, &mut rec, REL_OFF, part(&lw.clip_scales, 3072 * 4, 384 * 4), t, 16, c.rel_l2_clip_threshold, lw.full, pos0);
+            let qblocks = t.div_ceil(8);
+            let rel = part(&a.proj, REL_OFF as u64 * 4, a.proj.size - REL_OFF as u64 * 4);
+            gpu.dispatch(
+                &mut rec,
+                K::Attention,
+                &[t, nh, c.num_key_value_heads as u32, pos0, st.cap, lw.window, lw.rel_extent, scale, ATTN_IN_ROWS, ATTN_IN_ROWS, SMALL, qblocks],
+                &[a.proj.all(), st.k.all(), st.v.all(), rel, lw.rel_profile.all(), a.small.all(), a.ao.all()],
+                grid(nh * qblocks),
+            );
         }
-        let nb_after = if boundary { l / block + 1 } else { nb_before };
-        let slots_after: Vec<u32> = (0..nb_after as u32).collect();
-        self.attn_res(gpu, &mut rec, &a.blocks, &slots_after, &a.resid, 0, &lw.mlp_q, 0, 1, &[&a.m], t);
-        let mut msrc = &a.m;
-        if let Some(c) = ctrl {
-            self.msg_gates(gpu, &mut rec, c, &[(3, msrc)], t);
-            msrc = &a.gated[3];
-        }
-        self.rmsnorm(gpu, &mut rec, msrc, &lw.mlp_norm, &a.xm, t, d, 0);
+        let att = if t == 1 { &a.part } else { &a.ao };
+        gpu.dispatch(
+            &mut rec,
+            K::GateRot,
+            &[t, splits, ATTN_IN_ROWS, GATE_OFF, SMALL, if lw.wo.lora.is_some() { 32 } else { 0 }],
+            &[att.all(), a.proj.all(), lw.o_rot.sg.all(), lw.o_rot.q.all(), lw.o_dense.all(), a.small.all(), a.gor.all(), a.lora.all()],
+            grid(t),
+        );
+        self.qmatmul(gpu, &mut rec, &lw.wo, &a.gor, &a.o, t, 0, Some((&a.lora, 32, 0)), None);
+        gpu.dispatch(
+            &mut rec,
+            K::AttnOut,
+            &[t, pos0, boundary as u32, (l / block) as u32 * so],
+            &[a.o.all(), lw.attn_taps.all(), a.cur.all(), st.ha.all(), a.blocks.all(), a.resid.all()],
+            grid((t * d).div_ceil(256)),
+        );
+        self.conv_hist(gpu, &mut rec, &a.o, &st.ha, d, d, 0, t, pos0);
 
         // ---- mixture of experts
-        self.moe(gpu, &mut rec, lw, t);
-        self.conv(gpu, &mut rec, &a.mo, &st.hm, &lw.mlp_conv, None, &a.mc, d, t, pos0);
-        self.ew(gpu, &mut rec, 0, n, &a.resid, &a.mc, &a.mc, &a.cur);
+        self.attn_res(gpu, &mut rec, &a.blocks, (l / block + 1) as u32, &a.resid, 0, &lw.mlp_q, 0, 1, &a.m, t);
+        let mut msrc = a.m.all();
+        if looped {
+            self.msg_gate(gpu, &mut rec, lw, &a.m, 0, 3, 1, t)?;
+            msrc = Slice { buf: &a.gated, offset: 3 * so as u64 * 4, size: so as u64 * 4 };
+        }
+        self.moe(gpu, &mut rec, lw, st, msrc, t, pos0);
 
         if self.dump.is_some() {
-            gpu.copy_at_end(&mut rec, &a.cur, 0, &a.dbg_stage, 0, (n * 4) as u64);
+            let bytes = (t * d * 4) as u64;
+            gpu.copy_at_end(&mut rec, &a.cur, 0, &a.dbg_stage, 0, bytes);
             gpu.submit(rec);
-            let b = gpu.read(&self.acts.dbg_stage, (n * 4) as u64)?;
+            let b = gpu.read(&self.acts.dbg_stage, bytes)?;
             self.dump.as_mut().unwrap().push(bytemuck::cast_slice::<u8, f32>(&b).to_vec());
             rec = gpu.recorder();
         }
         Ok(rec)
     }
 
-    /// Route `xm` and run the selected experts into `mo`. A single token runs its experts
-    /// directly; a chunk is grouped by expert on the GPU, which also sizes the dispatches.
-    fn moe(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, t: u32) {
+    /// Route `x`, run the selected experts and add the result to the residual, giving `cur`. A
+    /// single token runs its experts directly; a chunk is grouped by expert on the GPU, which
+    /// also sizes the dispatches.
+    #[allow(clippy::too_many_arguments)]
+    fn moe(&self, gpu: &mut Gpu, rec: &mut Recorder, lw: &LayerW, st: &AppState, x: Slice, t: u32, pos0: u32) {
         let c = &self.cfg;
         let a = &self.acts;
         let d = D as u32;
-        let (ne, topk, inter) = (c.n_routed_experts as u32, c.num_experts_per_tok as u32, c.intermediate_size as u32);
+        let (topk, inter) = (c.num_experts_per_tok as u32, c.intermediate_size as u32);
         let na = t * topk;
-        self.matmul(gpu, rec, &lw.router, &a.xm, &a.rlog, t);
-        self.rotate(gpu, rec, &lw.gu.rot, &a.xm, &a.xmr, t);
-        gpu.dispatch(rec, K::Router, &[t, ne, topk, (c.route_scale as f32).to_bits()], &[a.rlog.all(), lw.router_bias.all(), a.ids.all(), a.wts.all()], grid(t));
+        let f = |x: f64| (x as f32).to_bits();
+        gpu.dispatch(
+            rec,
+            K::MlpIn,
+            &[t, topk, f(c.route_scale), f(c.rms_norm_eps)],
+            &[x, lw.mlp_norm.all(), lw.gu.rot.sg.all(), lw.gu.rot.q.all(), lw.router.all(), a.xmr.all(), a.route.all()],
+            grid(t),
+        );
         let batched = t > 1;
         if batched {
-            gpu.dispatch(rec, K::MoeGroup, &[na, BATCH, EXPERT_BLOCKS], &[a.ids.all(), a.sorted.all(), a.jobs.all(), a.args.all()], grid(1));
+            gpu.dispatch(rec, K::MoeGroup, &[na, BATCH, EXPERT_BLOCKS], &[a.route.all(), a.sorted.all(), a.jobs.all(), a.args.all()], grid(1));
         }
         let side = |gpu: &mut Gpu, rec: &mut Recorder, side: u32, s: &ExpertSide, x: &Buf, cols: u32, y: &Buf| {
             let params = [cols, EXPERT_BLOCKS, t, cols, d, 0, 0, side, topk];
@@ -896,17 +795,23 @@ impl Model {
                 bufs.extend([a.jobs.all(), a.sorted.all()]);
                 Wg::Indirect(a.args.raw.clone())
             } else {
-                bufs.push(a.ids.all());
+                bufs.push(a.route.all());
                 grid(na * EXPERT_BLOCKS).into()
             };
             gpu.dispatch(rec, K::Q(Fmt::Expert, batched), &params, &bufs, wg);
         };
         side(gpu, rec, 0, &lw.gu, &a.xmr, d, &a.h);
-        let caps = [(c.mlp_gate_softcap as f32).to_bits(), (c.mlp_up_softcap as f32).to_bits()];
-        gpu.dispatch(rec, K::Swiglu, &[na, inter, caps[0], caps[1]], &[a.h.all(), a.act.all()], grid((na * inter).div_ceil(256)));
-        self.rotate(gpu, rec, &lw.dn.rot, &a.act, &a.actr, na);
+        let rot = &lw.dn.rot;
+        gpu.dispatch(rec, K::Swiglu, &[na, f(c.mlp_gate_softcap), f(c.mlp_up_softcap)], &[a.h.all(), rot.sg.all(), rot.q.all(), a.actr.all()], grid(na));
         side(gpu, rec, 1, &lw.dn, &a.actr, inter, &a.y2);
-        gpu.dispatch(rec, K::MoeCombine, &[t, d, topk], &[a.y2.all(), a.wts.all(), a.mo.all()], grid((t * d).div_ceil(256)));
+        gpu.dispatch(
+            rec,
+            K::MoeOut,
+            &[t, pos0, topk],
+            &[a.y2.all(), a.route.all(), lw.mlp_taps.all(), a.resid.all(), st.hm.all(), a.mo.all(), a.cur.all()],
+            grid((t * d).div_ceil(256)),
+        );
+        self.conv_hist(gpu, rec, &a.mo, &st.hm, d, d, 0, t, pos0);
     }
 
     /// Run `tokens` at positions pos0..; returns the soft-capped logits of the last one.

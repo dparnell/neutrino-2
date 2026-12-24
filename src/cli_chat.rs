@@ -106,6 +106,7 @@ pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize) -> Result<()> {
             pos += c;
         }
         let pf = t0.elapsed().as_secs_f64();
+        show_profile(&l.gpu, "prefill", ids.len().div_ceil(l.model.tm));
         let mut next = sampler::argmax(&logits.unwrap());
         let t1 = std::time::Instant::now();
         for i in 0..n_gen {
@@ -113,6 +114,7 @@ pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize) -> Result<()> {
             next = sampler::argmax(&lg);
         }
         let dt = t1.elapsed().as_secs_f64();
+        show_profile(&l.gpu, "decode", n_gen);
         println!(
             "prompt {:>6}: prefill {:>7.1} tok/s ({pf:.2} s) | decode {:>6.2} tok/s",
             ids.len(),
@@ -121,4 +123,15 @@ pub fn bench(l: &mut Loaded, lens: &[usize], n_gen: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn show_profile(gpu: &crate::gpu::Gpu, what: &str, passes: usize) {
+    let p = gpu.take_profile();
+    if p.is_empty() {
+        return;
+    }
+    println!("{what}: {:.2} ms of GPU time per forward pass", p.iter().map(|x| x.2).sum::<f64>() / passes as f64);
+    for (k, n, ms) in p {
+        println!("  {:<22} {:>6.1} dispatches {:>9.3} ms", format!("{k:?}"), n as f64 / passes as f64, ms / passes as f64);
+    }
 }

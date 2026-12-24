@@ -7,7 +7,7 @@
 // rs:    [t][nh][16] f32 (row stride rs_stride) ; proj: [16][rel_extent] f32 ; sinks: [t][nh] (row stride s_stride)
 // out:   [t][nh][128]
 struct Params { t: u32, nh: u32, nkv: u32, pos0: u32, cap: u32, window: u32, rel_extent: u32, scale: f32,
-                q_stride: u32, rs_stride: u32, s_stride: u32, qblocks: u32, splits: u32, split_len: u32 }
+                q_stride: u32, rs_stride: u32, s_stride: u32, qblocks: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: array<u32>;
@@ -16,8 +16,6 @@ struct Params { t: u32, nh: u32, nkv: u32, pos0: u32, cap: u32, window: u32, rel
 @group(0) @binding(5) var<storage, read> proj: array<f32>;
 @group(0) @binding(6) var<storage, read> sinks: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out: array<f32>;
-// split-K partials: [(h * t + q) * splits + split][130] = (m, l, acc[128])
-@group(0) @binding(8) var<storage, read_write> part: array<f32>;
 
 const QT: u32 = 8u;
 const KB: u32 = 32u;
@@ -30,9 +28,7 @@ var<workgroup> sc: array<f32, 256>;       // [QT][KB]
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {
-    let id0 = linear_wg(wid, nwg);
-    let split = id0 % p.splits;
-    let id = id0 / p.splits;
+    let id = linear_wg(wid, nwg);
     let h = id / p.qblocks;
     let qb = id % p.qblocks;
     let q0 = qb * QT;
@@ -63,7 +59,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     var m = 0.0;
     if (qvalid) { m = sinks[(q0 + my_q) * p.s_stride + h]; }
     var l = 1.0;
-    if (p.splits > 1u) { m = NEG_BIG; l = 0.0; }
     var acc0 = vec4<f32>(0.0);
     var acc1 = vec4<f32>(0.0);
 
@@ -73,11 +68,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     if (p.window > 0u && first_pos + 1u > p.window) { k_start = first_pos + 1u - p.window; }
     let k_end = last_pos + 1u;
     k_start = k_start / KB * KB;
-    var k_stop = k_end;
-    if (p.splits > 1u) {
-        k_start = k_start + split * p.split_len;
-        k_stop = min(k_end, k_start + p.split_len);
-    }
+    let k_stop = k_end;
 
     for (var k0 = k_start; k0 < k_stop; k0 += KB) {
         workgroupBarrier();
@@ -137,13 +128,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         }
         m = tmax;
     }
-    if (qvalid && p.splits > 1u) {
-        let pb = ((h * p.t + q0 + my_q) * p.splits + split) * 130u;
-        if (my_d == 0u) { part[pb] = m; part[pb + 1u] = l; }
-        let ab = pb + 2u + my_d;
-        part[ab] = acc0.x; part[ab + 1u] = acc0.y; part[ab + 2u] = acc0.z; part[ab + 3u] = acc0.w;
-        part[ab + 4u] = acc1.x; part[ab + 5u] = acc1.y; part[ab + 6u] = acc1.z; part[ab + 7u] = acc1.w;
-    } else if (qvalid) {
+    if (qvalid) {
         let ob = (q0 + my_q) * p.nh * 128u + h * 128u + my_d;
         let inv = 1.0 / l;
         out[ob] = acc0.x * inv; out[ob + 1u] = acc0.y * inv; out[ob + 2u] = acc0.z * inv; out[ob + 3u] = acc0.w * inv;

@@ -37,6 +37,9 @@ struct ModelArgs {
     /// Prefill chunk size (tokens per forward pass).
     #[arg(long, default_value_t = 512)]
     chunk: usize,
+    /// Time every GPU kernel (slows everything down; used by `bench`).
+    #[arg(long, hide = true)]
+    profile: bool,
     /// GPU adapter index (see `neutrino devices`).
     #[arg(long)]
     adapter: Option<usize>,
@@ -205,7 +208,7 @@ pub(crate) fn load_model(m: &ModelArgs) -> Result<Loaded> {
     let w = Arc::new(weights::Weights::open(&m.model_dir)?);
     let cfg = w.config.clone();
     let tp = Arc::new(text::TextProcessor::load(&m.model_dir)?);
-    let gpu = gpu::Gpu::new(m.adapter)?;
+    let gpu = gpu::Gpu::new(m.adapter, m.profile)?;
     tracing::info!("GPU: {} ({:?})", gpu.info.name, gpu.info.backend);
     let opts = model::ModelOptions { ctx: m.ctx, chunk: m.chunk, rewind_slack: 2048 };
     let model = model::Model::load(&gpu, w, &cfg.text_config, &opts)?;

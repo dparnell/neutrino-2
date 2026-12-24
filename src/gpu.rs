@@ -10,6 +10,7 @@ use crate::qmat::{self, Fmt};
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_BUF_ID: AtomicU64 = AtomicU64::new(1);
@@ -59,48 +60,73 @@ impl Buf {
 pub enum K {
     RmsNorm,
     Gemv,
-    Gemm,
+    Rot,
     AttnRes,
-    ScaledClip,
-    Conv,
-    ConvHist,
+    MsgGate,
+    AttnIn,
     KvStore,
+    ConvHist,
+    ScaledClip,
     Attention,
-    AttnCombine,
-    Router,
+    Attention1,
+    GateRot,
+    AttnOut,
+    MlpIn,
     MoeGroup,
     Swiglu,
-    MoeCombine,
-    Ew,
-    Rot,
+    MoeOut,
     Head,
     /// Quantised matrix product; `true` for the batched (prefill) variant.
     Q(Fmt, bool),
 }
 
+macro_rules! wgsl {
+    ($($f:literal),+) => { concat!($(include_str!(concat!("shaders/", $f, ".wgsl")), "\n"),+) };
+}
+
 const KERNELS: &[(K, &str)] = &[
-    (K::RmsNorm, include_str!("shaders/rmsnorm.wgsl")),
-    (K::Gemv, include_str!("shaders/gemv.wgsl")),
-    (K::Gemm, include_str!("shaders/gemm.wgsl")),
-    (K::AttnRes, include_str!("shaders/attn_res.wgsl")),
-    (K::ScaledClip, include_str!("shaders/scaled_clip.wgsl")),
-    (K::Conv, include_str!("shaders/conv.wgsl")),
-    (K::ConvHist, include_str!("shaders/conv_hist.wgsl")),
-    (K::KvStore, include_str!("shaders/kv_store.wgsl")),
-    (K::Attention, include_str!("shaders/attention.wgsl")),
-    (K::AttnCombine, include_str!("shaders/attn_combine.wgsl")),
-    (K::Router, include_str!("shaders/router.wgsl")),
-    (K::MoeGroup, include_str!("shaders/moe_group.wgsl")),
-    (K::Swiglu, include_str!("shaders/swiglu.wgsl")),
-    (K::MoeCombine, include_str!("shaders/moe_combine.wgsl")),
-    (K::Ew, include_str!("shaders/ew.wgsl")),
-    (K::Rot, include_str!("shaders/rot.wgsl")),
-    (K::Head, include_str!("shaders/head.wgsl")),
+    (K::RmsNorm, wgsl!("rmsnorm")),
+    (K::Gemv, wgsl!("gemv")),
+    (K::Rot, wgsl!("rot")),
+    (K::AttnRes, wgsl!("attn_res")),
+    (K::MsgGate, wgsl!("msg_gate")),
+    (K::AttnIn, wgsl!("rowkit", "dense", "rms_load", "attn_in")),
+    (K::KvStore, wgsl!("conv_common", "kv_store")),
+    (K::ConvHist, wgsl!("conv_hist")),
+    (K::ScaledClip, wgsl!("scaled_clip")),
+    (K::Attention, wgsl!("attention")),
+    (K::Attention1, wgsl!("attention1")),
+    (K::GateRot, wgsl!("rowkit", "dense", "gate_rot")),
+    (K::AttnOut, wgsl!("conv_common", "attn_out")),
+    (K::MlpIn, wgsl!("rowkit", "dense", "rms_load", "mlp_in")),
+    (K::MoeGroup, wgsl!("moe_group")),
+    (K::Swiglu, wgsl!("rowkit", "swiglu")),
+    (K::MoeOut, wgsl!("conv_common", "moe_out")),
+    (K::Head, wgsl!("head")),
 ];
 
+/// Constants for the kernels built on `rowkit.wgsl`: rotation shape and threads per workgroup.
+fn row_shape(k: K) -> Option<(u32, u32, u32)> {
+    match k {
+        K::AttnIn | K::MlpIn => Some((9, 256, 256)),
+        K::GateRot => Some((3, 1024, 256)),
+        K::Swiglu => Some((9, 128, 128)),
+        _ => None,
+    }
+}
+
 fn kernels() -> Vec<(K, String)> {
-    let mut v: Vec<(K, String)> = KERNELS.iter().map(|(k, s)| (*k, s.to_string())).collect();
-    for f in [Fmt::Nf4, Fmt::Nf5, Fmt::Expert] {
+    let mut v: Vec<(K, String)> = KERNELS
+        .iter()
+        .map(|&(k, s)| match row_shape(k) {
+            Some((bk, bn, threads)) => {
+                let gain = format!("{:?}", 1.0 / (bn as f32).sqrt());
+                (k, format!("const BK: u32 = {bk}u;\nconst BN: u32 = {bn}u;\nconst THREADS: u32 = {threads}u;\n{}", s.replace("ROT_GAIN_VALUE", &gain)))
+            }
+            None => (k, s.to_string()),
+        })
+        .collect();
+    for f in [Fmt::AttnIn, Fmt::Nf4, Fmt::Expert] {
         v.extend([false, true].map(|b| (K::Q(f, b), qmat::shader(f, b))));
     }
     v.extend([Fmt::Nf3, Fmt::Head].map(|f| (K::Q(f, false), qmat::shader(f, false))));
@@ -124,6 +150,7 @@ pub struct Gpu {
     params_buf: Buf,
     param_align: usize,
     bind_cache: HashMap<(K, Vec<(u64, u64, u64)>), wgpu::BindGroup>,
+    profile: Option<Mutex<HashMap<K, (u64, f64)>>>,
 }
 
 /// Workgroup counts of a dispatch: given, or read from a buffer the GPU wrote.
@@ -172,7 +199,8 @@ impl Gpu {
         wgpu::Instance::new(desc)
     }
 
-    pub fn new(adapter_index: Option<usize>) -> Result<Self> {
+    /// `profile` times every dispatch with timestamp queries (slow; see `take_profile`).
+    pub fn new(adapter_index: Option<usize>, profile: bool) -> Result<Self> {
         // WGPU_BACKEND (vulkan, dx12, metal, gl) overrides wgpu's default backend choice.
         let candidates = [wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)];
 
@@ -218,7 +246,7 @@ impl Gpu {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("neutrino"),
-            required_features: wgpu::Features::empty(),
+            required_features: if profile { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: limits.clone(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -274,6 +302,7 @@ impl Gpu {
             params_buf,
             param_align,
             bind_cache: HashMap::new(),
+            profile: profile.then(Default::default),
         })
     }
 
@@ -460,6 +489,9 @@ impl Gpu {
             self.queue
                 .write_buffer(&self.params_buf.raw, lo as u64, &params[lo..]);
         }
+        if self.profile.is_some() {
+            return self.submit_profiled(ops, copies);
+        }
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -490,6 +522,66 @@ impl Gpu {
             enc.copy_buffer_to_buffer(src, *so, dst, *d_off, *size);
         }
         self.queue.submit([enc.finish()])
+    }
+
+    /// Like `encode_and_submit`, with one timed pass per dispatch; blocks until they finish.
+    fn submit_profiled(&self, ops: &[Op], copies: &[(wgpu::Buffer, u64, wgpu::Buffer, u64, u64)]) -> wgpu::SubmissionIndex {
+        const N: usize = 1024;
+        for part in ops.chunks(N) {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            let set = self.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 * N as u32 });
+            let mut kernels = Vec::new();
+            for op in part {
+                match op {
+                    Op::Copy { src, src_off, dst, dst_off, size } => enc.copy_buffer_to_buffer(src, *src_off, dst, *dst_off, *size),
+                    Op::Dispatch { kernel, bind_group, wg } => {
+                        let i = 2 * kernels.len() as u32;
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: None,
+                            timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &set, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) }),
+                        });
+                        kernels.push(*kernel);
+                        pass.set_pipeline(&self.pipelines[kernel].0);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        match wg {
+                            Wg::Direct(n) => pass.dispatch_workgroups(n[0], n[1], n[2]),
+                            Wg::Indirect(b) => pass.dispatch_workgroups_indirect(b, 0),
+                        }
+                    }
+                }
+            }
+            let bytes = kernels.len() as u64 * 16;
+            let resolved = Self::make_buffer(&self.device, "timestamps", bytes, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            let staging = self.readback_buffer(bytes);
+            if bytes > 0 {
+                enc.resolve_query_set(&set, 0..2 * kernels.len() as u32, &resolved.raw, 0);
+                enc.copy_buffer_to_buffer(&resolved.raw, 0, &staging.raw, 0, bytes);
+            }
+            self.queue.submit([enc.finish()]);
+            if bytes == 0 {
+                continue;
+            }
+            let ticks: Vec<u64> = bytemuck::cast_slice(&self.read(&staging, bytes).expect("reading timestamps")).to_vec();
+            let mut acc = self.profile.as_ref().unwrap().lock().unwrap();
+            for (k, t) in kernels.iter().zip(ticks.chunks_exact(2)) {
+                let e = acc.entry(*k).or_default();
+                e.0 += 1;
+                e.1 += t[1].saturating_sub(t[0]) as f64 * self.queue.get_timestamp_period() as f64 * 1e-6;
+            }
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (src, so, dst, d_off, size) in copies {
+            enc.copy_buffer_to_buffer(src, *so, dst, *d_off, *size);
+        }
+        self.queue.submit([enc.finish()])
+    }
+
+    /// Per-kernel (dispatches, milliseconds) since the last call, slowest first.
+    pub fn take_profile(&self) -> Vec<(K, u64, f64)> {
+        let Some(p) = &self.profile else { return Vec::new() };
+        let mut v: Vec<_> = std::mem::take(&mut *p.lock().unwrap()).into_iter().map(|(k, (n, ms))| (k, n, ms)).collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
     }
 
     /// Copy `size` bytes of `src` to the host (blocking).
