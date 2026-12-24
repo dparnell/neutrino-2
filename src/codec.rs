@@ -137,6 +137,13 @@ pub fn trellis_value(state: u32, cb: &[f32]) -> [f32; 4] {
     [cb[i], cb[i + 1], neg(12, cb[i + 2]), neg(13, cb[i + 3])]
 }
 
+/// The compact codebook (1024 x 4 i8, in 1/32) as f16, expanded by its cyclic permutations:
+/// entry `i + 1024 r` is entry `i` rotated left by `r` places. Used by the GPU kernels.
+pub fn trellis_lut(small: &[u8]) -> Vec<u8> {
+    let at = |i: usize| half::f16::from_f32(small[i] as i8 as f32 / 32.0).to_le_bytes();
+    (0..4096 * 4).flat_map(|k| at((k / 4 % 1024) * 4 + (k + k / 4096) % 4)).collect()
+}
+
 /// Decode one tail-biting tile from an MSB-first bit reader over `144 * rate` bits.
 fn trellis_tile(rate: usize, bit: impl Fn(usize) -> u32, cb: &[f32], scale: f32, out: &mut Vec<f32>) {
     let n = 144 * rate;
@@ -254,6 +261,18 @@ mod tests {
         assert!((norm(&x) - norm(&y)).abs() < 1e-3);
         r.inverse(&mut y);
         assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    #[test]
+    fn expanded_lut_rotates_left() {
+        let small: Vec<u8> = (0..4096).map(|i| (i % 4) as u8 * 32).collect();
+        let lut = trellis_lut(&small);
+        assert_eq!(lut.len(), 4096 * 8);
+        for r in 0..4 {
+            for j in 0..4 {
+                assert_eq!(f16_at(&lut, (r * 1024 + 7) * 4 + j), ((j + r) % 4) as f32);
+            }
+        }
     }
 
     #[test]

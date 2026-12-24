@@ -84,16 +84,15 @@ fn trellis_unit(rates: &[u32]) -> String {
 }
 
 const TRELLIS_FN: &str = "
-// Hash the 16-bit state, look up four weights in the 1024-entry codebook (values / 32), permute
-// them cyclically by the top two bits and flip signs with bits 10..13.
+// Hash the 16-bit state and look up four f16 weights. `lut` is the 1024-entry codebook expanded by
+// its four cyclic permutations (`codec::trellis_lut`); bits 10..13 of the hash flip the signs.
 fn trellis(st: u32) -> vec4<f32> {
     var s = (((st >> 8u) ^ st) * 0x88B5u) & 0xffffu;
-    s = (((s >> 7u) ^ s) * 0xDB2Du) & 0xffffu;
-    let t = (s >> 9u) ^ s;
-    var l = unpack4x8snorm(lut[t & 1023u]) * (127.0 / 32.0);
-    l = select(l, l.yzwx, (t & 0x4000u) != 0u);
-    l = select(l, l.zwxy, (t & 0x8000u) != 0u);
-    return bitcast<vec4<f32>>(bitcast<vec4<u32>>(l) ^ ((vec4<u32>(s) << vec4<u32>(21u, 20u, 19u, 18u)) & vec4<u32>(0x80000000u)));
+    s = ((s >> 7u) ^ s) * 0xDB2Du;
+    let t = ((s & 0xffffu) >> 9u) ^ s;
+    let l = lut[(t & 1023u) | ((t >> 4u) & 0xC00u)];
+    return vec4<f32>(unpack2x16float(l.x ^ (((s << 5u) & 0x8000u) | ((s << 20u) & 0x80000000u))),
+                     unpack2x16float(l.y ^ (((s << 3u) & 0x8000u) | ((s << 18u) & 0x80000000u))));
 }
 fn half_at(b: u32) -> u32 { return (pay[b + lane / 2u] >> (16u * (lane & 1u))) & 0xffffu; }
 ";
@@ -157,7 +156,7 @@ struct Params { cols: u32, blocks: u32, t: u32, x_stride: u32, y_stride: u32, y_
     s += if lora {
         "@group(0) @binding(4) var<storage, read> nf4: array<vec2<f32>>;\n"
     } else if trellis {
-        "@group(0) @binding(4) var<storage, read> lut: array<u32>;\n"
+        "@group(0) @binding(4) var<storage, read> lut: array<vec2<u32>>;\n"
     } else {
         "@group(0) @binding(4) var<storage, read> lut: array<f32>;\n"
     };

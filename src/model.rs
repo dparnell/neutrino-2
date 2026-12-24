@@ -236,7 +236,8 @@ pub struct ModelOptions {
 }
 
 const D: usize = 2304;
-const MAX_SPLITS: u32 = 64;
+/// Workgroups per head in single-token attention (`gate_rot.wgsl` merges at most 16).
+const MAX_SPLITS: u32 = 16;
 /// Largest prefill chunk: keeps the expert dispatch below 65535 workgroups.
 pub const MAX_CHUNK: usize = 1024;
 /// Layer applications per submission while prefilling (OS watchdogs reset long submissions).
@@ -366,12 +367,13 @@ impl Model {
         }
         let nf4 = codec::table(&codec::NF4_BITS);
         let pairs: Vec<f32> = (0..256).flat_map(|b| [nf4[b & 15], nf4[b >> 4]]).collect();
+        let lut = |n: &str| -> Result<Buf> { Ok(gpu.storage_init(n, &codec::trellis_lut(w.get(n)?.data))) };
         let tables = Tables {
             nf4: gpu.storage_init("nf4", f32_bytes(&pairs)),
             nf5: gpu.storage_init("nf5", f32_bytes(&codec::table(&codec::NF5_BITS))),
             nf3: gpu.storage_init("nf3", f32_bytes(&codec::table(&codec::NF3_BITS))),
-            experts: ld.raw("exp_lut_i8")?,
-            vocab: ld.raw("vocab_lut_i8")?,
+            experts: lut("exp_lut_i8")?,
+            vocab: lut("vocab_lut_i8")?,
         };
         tracing::info!("weights uploaded in {:.1} s", t0.elapsed().as_secs_f64());
 
