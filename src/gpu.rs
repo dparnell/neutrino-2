@@ -155,6 +155,8 @@ pub struct Gpu {
     param_align: usize,
     bind_cache: HashMap<(K, Vec<(u64, u64, u64)>), wgpu::BindGroup>,
     profile: Option<Mutex<HashMap<K, (u64, f64)>>>,
+    /// Bytes uploaded since the last flush.
+    staged: AtomicU64,
 }
 
 /// Workgroup counts of a dispatch: given, or read from a buffer the GPU wrote.
@@ -306,6 +308,7 @@ impl Gpu {
             params_buf,
             param_align,
             bind_cache: HashMap::new(),
+            staged: AtomicU64::new(0),
             profile: profile.then(Default::default),
         })
     }
@@ -356,7 +359,22 @@ impl Gpu {
             .slice(..data.len())
             .copy_from_slice(data);
         raw.unmap();
+        // Release upload staging memory as we go. Left to the first submission it would double the
+        // size of the weights, and the driver would place later buffers in system memory.
+        let pending = self.staged.fetch_add(size, Ordering::Relaxed) + size;
+        if pending > 256 << 20 {
+            self.flush_uploads();
+        }
         Buf::new(raw, size)
+    }
+
+    /// Finish pending uploads and free their staging memory.
+    pub fn flush_uploads(&self) {
+        self.staged.store(0, Ordering::Relaxed);
+        self.queue.submit([]);
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            tracing::warn!("waiting for uploads: {e}");
+        }
     }
 
     pub fn readback_buffer(&self, size: u64) -> Buf {

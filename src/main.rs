@@ -67,8 +67,14 @@ enum Cmd {
         #[command(flatten)]
         m: ModelArgs,
         /// Prompt text (special tokens allowed).
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         prompt: String,
+        /// Read the prompt from this file instead.
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Run the last N tokens one at a time (validation of decoding after a long prefill).
+        #[arg(long, default_value_t = 0)]
+        tail: usize,
         /// Write logits (f32 LE) here.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -272,8 +278,12 @@ fn run(cli: Cli) -> Result<()> {
             println!("{:?}", tp.encode(&s)?);
             Ok(())
         }
-        Cmd::Logits { m, prompt, out, step, dump, truncate } => {
+        Cmd::Logits { m, prompt, prompt_file, tail, out, step, dump, truncate } => {
             let mut l = load_model(&m)?;
+            let prompt = match prompt_file {
+                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+                None => prompt,
+            };
             let mut ids = l.tp.encode(&prompt)?;
             if let Some(n) = truncate {
                 ids.truncate(n);
@@ -287,7 +297,8 @@ fn run(cli: Cli) -> Result<()> {
             let mut logits = None;
             let mut pos = 0;
             while pos < ids.len() {
-                let n = step.min(ids.len() - pos);
+                let batched = ids.len().saturating_sub(tail);
+                let n = if pos < batched { step.min(batched - pos) } else { 1 };
                 logits = l.model.forward(&mut l.gpu, &ids[pos..pos + n], pos, pos + n == ids.len())?;
                 pos += n;
             }
